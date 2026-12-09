@@ -1359,7 +1359,9 @@ mod tests {
     fn the_engine_edge_routes_only_named_paths_without_cookies() {
         let e = edge_conf(&[]);
         assert!(e.starts_with(&EDGE_CONF_TEMPLATE[..200]));
-        assert_eq!(e.matches("proxy_set_header Cookie \"\";").count(), 3);
+        // 3 engine routes + the template's @moved (a frozen site's old address,
+        // cms DECISIONS 0556): every one goes without the visitor's cookies.
+        assert_eq!(e.matches("proxy_set_header Cookie \"\";").count(), 4);
         assert_eq!(e.matches("set $engine http://engine:8080;").count(), 3);
         assert_eq!(e.matches("proxy_http_version 1.0;").count(), 3);
         assert!(!e.contains("(/v1/.*)$"));
@@ -1636,7 +1638,8 @@ mod tests {
         assert_eq!(
             one.matches("proxy_set_header X-Real-IP $remote_addr;")
                 .count(),
-            4
+            5,
+            "server-wide + 3 engine routes + the template's @moved"
         );
         assert!(
             !one.contains("$http_x_forwarded_for;"),
