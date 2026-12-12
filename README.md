@@ -203,7 +203,7 @@ cargo test -p aincient-core --test scenarios -- --ignored --test-threads=1
 ```
 
 They are `#[ignore]`d (plain `cargo test` skips them), need a running Docker with the compose
-plugin, and take about thirteen minutes together (32 scenarios, 35 tests, ~1030 s on OrbStack; 15–60 s each); CI runs them on Linux (`check.yml`,
+plugin, and take about thirteen minutes together (32 scenarios, 37 tests, ~1150 s on OrbStack; 15–60 s each); CI runs them on Linux (`check.yml`,
 job `scenarios`) on each of Docker's image stores (containerd, classic), which read an image's
 origin differently (`aincient_core::image_origin`), and once more on the classic store with an older
 Compose (2.20.2, Ubuntu 22.04's). Before a release, run them on a real Docker 24 box too: Docker 24
@@ -270,9 +270,11 @@ stamps a run's first log lines before its start time, which no CI leg reproduces
 | 25 | `app_down.rs` | `app down` keeps the volumes and the next Start recreates the containers on the same data; `down --wipe` writes the marker, removes every volume, and the next Start sets up a fresh site and clears the marker |
 | 26 | `update_local_build.rs` | a site on a harness-built local tag (no `pull_policy: never` overlay), tag moved to a second build: update refused before anything (`LocalBuild`, "nothing to download", `atelier app channel stable`), no pull; `.env`, compose.yaml, containers, image unchanged, no backup; `check_update` offers no update |
 | 27 | `engine_pin_kept.rs` | `image_origin` on real Docker (a local build never downloadable, the pulled db image is); engine off (`engine::disable`) keeps a local engine build known only by its `pinned-<project>` name |
-| 32 | `update_rollback.rs` | an update whose converge rolls back (converge's real lines, health FAIL 403): the site goes back to the build it was last Ready on (kept as `atelier-keep/<project>:last-ready`), answers, says "back on … and working" with the health reason; `.env` pinned to it, update target = the tag; a start stays on it; OSS Kerala's shape (left on a failed build by an older Manager, then a second failed update) goes back to the last **Ready** build, not the one that ran; an update that works unpins and moves the kept tag |
-| 32b | `update_rollback.rs` | the Ready build removed from the computer: the rollback downloads it again by digest from a local `registry:2` and pins `.env` to `repo@sha256:…` |
+| 32 | `update_rollback.rs` | an update whose converge rolls back (converge's real lines, health FAIL 403): the site goes back to the build it was last Ready on (kept as `atelier-keep/<project>-<hash>:last-ready`), answers, says "back on … and working" with the health reason; `.env` pinned to it, update target = the tag; a start stays on it; OSS Kerala's shape (left on a failed build by an older Manager, then a second failed update) goes back to the last **Ready** build, not the one that ran; an update that works unpins and moves the kept tag |
+| 32b | `update_rollback.rs` | the Ready build removed from the computer: the rollback downloads it again by digest from a local `registry:2` (recorded from the image's real origin, the registry's port kept on containerd), tags it again and pins `.env` to the kept tag, never `repo@sha256:…` (it stops resolving on containerd once the tag moves) |
 | 32c | `update_rollback.rs` | a local build removed: no way back, so the message says the data was put back and the version wasn't; never "back on"; `.env` untouched |
+| 32d | `update_rollback.rs` | no `.last-ready` and the site runs a build whose own converge failed (OSS Kerala's shape on a first update): that build is no way back, so "no earlier version … known to run your site's data", never "back on"; `.env` untouched |
+| 32e | `update_rollback.rs` | the new build's first converge dies (exit 137) and the restart policy runs it again, which prints "rolled back": no rollback (the data's state is unknown), "restarted while it was updating", "Nothing was changed back"; `.env` and update target untouched |
 
 **Guard: every changing call names its scenario** (`crates/aincient-core/tests/docker_guard.rs`,
 runs in plain `cargo test`). It scans `crates/*/src` (not test code) for calls that change the

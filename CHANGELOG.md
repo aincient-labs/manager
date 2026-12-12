@@ -16,9 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stays on that version until an update works (**Continue update** tries again). If the old version
   can't be started or is gone, the message says your pages and settings were put back and the version
   wasn't, and what to do next.
-- The version your site last worked on is kept on your computer (as `atelier-keep/<site>:last-ready`),
-  so cleaning up after another site's update no longer removes it. If it is gone anyway, Atelier
-  downloads it again.
+- The version your site last worked on is kept on your computer (as `atelier-keep/<site>-<id>:last-ready`),
+  so cleaning up after another site's update no longer removes it. While your site is held on it,
+  `.env` names that kept copy, which works the same on both of Docker's image stores. If it is gone
+  anyway, Atelier downloads it again and keeps it the same way.
+- Atelier never moves your site back when it can't tell what state your data is in: when the site
+  restarted during the update (for example, its update was stopped for lack of memory and ran
+  again), or when it doesn't know a version that ran your data. It then says your site still runs the
+  new version and that nothing was changed back.
 - A failed update's message says why it failed in plain words (for example, "your front page answered
   visitors with an error (HTTP 403)"), not only "run a checkup".
 - The checkup (`atelier doctor`, System → Troubleshoot) warns when your front page isn't published, so
