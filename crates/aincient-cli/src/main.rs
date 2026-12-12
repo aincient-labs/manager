@@ -3349,8 +3349,14 @@ fn list_backups(stack: &Stack) -> Result<()> {
         return Ok(());
     }
     for b in backups {
+        // The version of the data inside, from the archive's manifest.
+        let version = b
+            .version
+            .as_deref()
+            .map(|v| format!(", Atelier {v}"))
+            .unwrap_or_default();
         println!(
-            "  {}  ({:.1} MB)",
+            "  {}  ({:.1} MB{version})",
             b.name,
             b.size_bytes as f64 / 1_048_576.0
         );

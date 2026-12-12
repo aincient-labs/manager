@@ -1698,7 +1698,35 @@ fn check_site(stack: &Stack, app_up: bool, out: &mut Vec<Check>) {
     hc.args(["exec", "-T", "app", HEALTHCHECK]);
     // Unbounded like `drush`: it bootstraps Drupal, and a slow-but-healthy site
     // timing out here would be "repaired" with a converge it never needed.
-    out.push(match docker::probe_unbounded(hc) {
+    // Its stderr is read on a pass too: a front page that isn't published passes
+    // with a warning (cms 0.38.1, DECISIONS 0562), which is the owner's to fix.
+    let health = hc
+        .output()
+        .map_err(|e| format!("couldn't run docker: {e}"))
+        .and_then(|out| {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if out.status.success() {
+                Ok(stderr)
+            } else if stderr.is_empty() {
+                Err(format!("docker exited with {}", out.status))
+            } else {
+                Err(stderr)
+            }
+        });
+    if let Some(warning) = health
+        .as_deref()
+        .ok()
+        .and_then(crate::last_ready::front_page_warning)
+    {
+        out.push(Check::bad(
+            "site.front_page",
+            Tier::Site,
+            "Front page visible to visitors",
+            Severity::Warn,
+            warning,
+        ));
+    }
+    out.push(match health {
         Ok(_) => Check::ok("site.health", Tier::Site, "Site health check"),
         Err(e) => Check::bad(
             "site.health",

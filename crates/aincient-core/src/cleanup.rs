@@ -140,6 +140,12 @@ fn select_by(
     downloadable: impl Fn(&str, &[&Row]) -> bool,
 ) -> Vec<(String, String, Vec<String>)> {
     let qualifies = |r: &Row| -> bool {
+        // A site's way back after a failed update (DECISIONS 0562): never
+        // after an update; on request only once no registered site names it
+        // (a removed site's), which `is_needed` below decides.
+        if crate::last_ready::is_keep_repo(&r.repo) {
+            return scope == Scope::Everything;
+        }
         if is_atelier_repo(&r.repo) {
             return match scope {
                 Scope::AfterUpdate => r.untagged(),
@@ -302,6 +308,9 @@ fn stack_needs(stack: &Stack) -> Vec<String> {
         }
     }
     refs.push(pinned_tag(&stack.project_name()));
+    // The image a failed update goes back to ([`crate::last_ready`]).
+    refs.push(crate::last_ready::keep_tag(stack));
+    refs.extend(crate::last_ready::read(stack).map(|r| r.id));
     refs
 }
 
@@ -596,6 +605,28 @@ mod tests {
 
     fn none() -> HashSet<String> {
         HashSet::new()
+    }
+
+    #[test]
+    fn a_kept_image_survives_another_sites_update_and_goes_only_once_no_site_names_it() {
+        // Site A's way back (0.36.1, untagged in its Atelier repository once
+        // `:latest` moved on, kept as `atelier-keep/a:last-ready`); site B's
+        // update then runs the clean-up (DECISIONS 0562).
+        let kept_a = CMS_OLD.replacen(
+            "ghcr.io/aincient-labs/atelier-cms\t<none>",
+            "atelier-keep/a\tlast-ready",
+            1,
+        );
+        let kept_a = kept_a.split('\t').take(3).collect::<Vec<_>>().join("\t") + "\t<none>";
+        let all = rows(&[CMS_OLD, &kept_a, CMS_LATEST]);
+        let after = select(&all, &none(), &none(), Scope::AfterUpdate);
+        assert!(after.is_empty(), "{after:?}");
+        let needed: HashSet<String> = ["atelier-keep/a:last-ready".to_string()].into();
+        assert!(select(&all, &none(), &needed, Scope::Everything)
+            .iter()
+            .all(|(id, _, _)| id[7..19] != short(CMS_OLD)));
+        // Site A removed: nothing names its tag any more, so Free up space may.
+        assert!(ids(&select(&all, &none(), &none(), Scope::Everything)).contains(&short(CMS_OLD)));
     }
 
     #[test]

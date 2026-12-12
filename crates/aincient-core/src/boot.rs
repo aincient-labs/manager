@@ -76,7 +76,8 @@ impl BootFailed {
 /// How often the wait looks at the containers and the app's log.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(5);
 
-const CHECKUP: &str = "Run a checkup (System → Troubleshoot, or `atelier doctor`) to see why.";
+pub(crate) const CHECKUP: &str =
+    "Run a checkup (System → Troubleshoot, or `atelier doctor`) to see why.";
 
 /// Docker's network for the site is half attached (review-tmp, 2026-11-14):
 /// a running container the network lists has no address on it, or the reverse.
@@ -199,9 +200,16 @@ pub(crate) fn boot_failure(log: &str) -> Option<String> {
     let said = if why.contains("database not reachable") {
         "Your site can't reach its database, so it couldn't finish starting.".to_string()
     } else if why.contains("rolled back to pre-upgrade snapshot") {
-        "The new version couldn't finish updating your site, so your site was put back \
-         the way it was before the update."
-            .to_string()
+        // Only the data was put back: the new version is what is running
+        // (DECISIONS 0562; an update goes back to the version the data matches,
+        // ops::roll_back_failed_update).
+        let reason = crate::last_ready::health_reason(log)
+            .map(|r| format!(" Why: {r}."))
+            .unwrap_or_default();
+        format!(
+            "The new version couldn't finish updating your site, so your pages and settings \
+             were put back as they were before it.{reason}"
+        )
     } else if why.contains("installed modules absent from this image") {
         format!(
             "This version is missing parts your site uses, so it left your site as it was ({why})."
@@ -1391,8 +1399,22 @@ mod tests {
         )
         .unwrap();
         assert!(
-            rolled.contains("put back the way it was before the update"),
+            rolled.contains("your pages and settings were put back as they were before it"),
             "{rolled}"
+        );
+        assert!(
+            !rolled.contains("the way it was"),
+            "never claims the version: {rolled}"
+        );
+        let with_reason = boot_failure(
+            "[health] FAIL: pending database updates remain after converge
+             [converge] FATAL: rolled back to pre-upgrade snapshot
+",
+        )
+        .unwrap();
+        assert!(
+            with_reason.contains("Why: some of the new version's database updates didn't finish."),
+            "{with_reason}"
         );
         assert_eq!(
             boot_failure("[converge] FATAL: post-install health check failed\n").unwrap(),
