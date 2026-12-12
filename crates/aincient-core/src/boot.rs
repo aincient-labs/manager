@@ -812,9 +812,9 @@ fn app_log(app: &AppRun) -> Option<String> {
 /// whole log) for a container that never ran before; `StartedAt` when the
 /// times can't be read or the container died since (restarting).
 pub(crate) fn log_since<'a>(started_at: &'a str, finished_at: &'a str) -> Option<&'a str> {
-    let parse = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    let parse = |t: &str| t.parse::<jiff::Timestamp>().ok();
     match (parse(started_at), parse(finished_at)) {
-        (Some(_), Some(f)) if f.timestamp() <= 0 => None,
+        (Some(_), Some(f)) if f.as_second() <= 0 => None,
         (Some(st), Some(f)) if f < st => Some(finished_at),
         _ => Some(started_at),
     }

@@ -3517,7 +3517,7 @@ pub fn backup(stack: &Stack, label: Option<&str>, r: &mut dyn Reporter) -> Resul
         stack.ensure_site_id()
     })?;
 
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let ts = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
     let stem = backup_stem(label, &ts);
     // Per-run paths: two backups at once (the GUI and the CLI, or a stepped
     // upgrade's own snapshot) must never pack each other's staging or write the
@@ -5163,7 +5163,7 @@ fn prune_automatic_backups(stack: &Stack, protect: Option<&Path>, r: &mut dyn Re
     let Some(since) = automatic_backups_since(stack) else {
         note_automatic_backups_since(
             stack,
-            &chrono::Local::now().format("%Y%m%d-%H%M%S").to_string(),
+            &jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string(),
         );
         return;
     };

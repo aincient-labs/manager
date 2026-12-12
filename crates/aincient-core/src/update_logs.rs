@@ -48,7 +48,7 @@ pub fn dir(stack: &Stack) -> PathBuf {
 /// Write the services' logs and states to a new file in [`dir`] and keep the
 /// newest [`KEEP`]. Returns the file.
 pub fn save(stack: &Stack) -> Result<PathBuf> {
-    let now = chrono::Local::now();
+    let now = jiff::Zoned::now();
     let mut sections = vec![Section {
         title: "docker compose ps -a".into(),
         body: compose_ps(stack),
@@ -66,7 +66,7 @@ pub fn save(stack: &Stack) -> Result<PathBuf> {
     let text = render(
         &format!(
             "Atelier: service logs saved after a failed update, {}\nSite: {}\n",
-            now.format("%Y-%m-%d %H:%M:%S %z"),
+            now.strftime("%Y-%m-%d %H:%M:%S %z"),
             stack.display_name()
         ),
         &sections,
@@ -76,7 +76,7 @@ pub fn save(stack: &Stack) -> Result<PathBuf> {
     let dir = dir(stack);
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     private(&dir, 0o700);
-    let stamp = now.format("%Y%m%d-%H%M%S").to_string();
+    let stamp = now.strftime("%Y%m%d-%H%M%S").to_string();
     let mut path = dir.join(format!("update-{stamp}.log"));
     let mut n = 2;
     while path.exists() {

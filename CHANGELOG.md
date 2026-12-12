@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new address (from the snapshot), instead of the snapshot's "not found" page. Needs Atelier
   0.35.0; an `edge.conf` you never edited is updated for you.
 
+### Security
+
+- Updated `serde_json`, `url` and `cookie` for RustSec advisories (RUSTSEC-2026-0649, -0650, -0659,
+  -0592, -0594), and replaced the unmaintained `chrono` (RUSTSEC-2026-0543) with `jiff`.
+
 ### Fixed
 
 - When an update can't finish and Atelier puts your site's data back, your site now goes back to the

@@ -1333,7 +1333,7 @@ impl Stack {
                 if current != template {
                     let aside = self.home.join(format!(
                         "{name}.replaced-{}",
-                        chrono::Local::now().format("%Y%m%d-%H%M%S")
+                        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S")
                     ));
                     // scenario: start_and_doctor_refuse_an_erased_database_and_a_restore_brings_it_back
                     std::fs::rename(&path, &aside).with_context(|| {
