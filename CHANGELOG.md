@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When an update can't finish and Atelier puts your site's data back, your site now goes back to the
+  version it last worked on too, and Atelier says so only once that version has answered: "The update
+  to 0.38.0 couldn't finish, so your site is back on 0.36.1 and working. Why: …". Before, it said your
+  site "was put back the way it was" while the site ran the new version on the old data. The site
+  stays on that version until an update works (**Continue update** tries again). If the old version
+  can't be started or is gone, the message says your pages and settings were put back and the version
+  wasn't, and what to do next.
+- The version your site last worked on is kept on your computer (as `atelier-keep/<site>-<id>:last-ready`),
+  so cleaning up after another site's update no longer removes it. While your site is held on it,
+  `.env` names that kept copy, which works the same on both of Docker's image stores. If it is gone
+  anyway, Atelier downloads it again and keeps it the same way.
+- Atelier never moves your site back when it can't tell what state your data is in: when the site
+  restarted during the update (for example, its update was stopped for lack of memory and ran
+  again), or when it doesn't know a version that ran your data. It then says your site still runs the
+  new version and that nothing was changed back.
+- A failed update's message says why it failed in plain words (for example, "your front page answered
+  visitors with an error (HTTP 403)"), not only "run a checkup".
+- The checkup (`atelier doctor`, System → Troubleshoot) warns when your front page isn't published, so
+  visitors get the access-denied page, and says how to fix it.
+- Backups record the Atelier version of the data inside them, which after a failed update can be older
+  than the version that was running. **Backups** and `atelier data list` show it.
+
 - The desktop app's checksum files (`.sha256` next to the `.dmg`, `.msi` and `.AppImage`) now name
   the file you download (`Atelier.Manager_…`), so `shasum -a 256 -c` checks it instead of saying the
   file could not be read.

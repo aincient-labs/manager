@@ -139,6 +139,14 @@ if [ "$tries" -lt 20 ]; then
     echo "[converge] running database updates (scenario: a slow migration)"
     sleep 20
   fi
+  # A converge killed once mid-update (scenario 32e): this run dies as the
+  # kernel's OOM killer would end it, the restart policy starts the next.
+  if [ -e "/opt/drupal/private/scn-boot-dies-once-$SCN_MARK" ] \
+     && [ ! -e "/opt/drupal/private/scn-died-$SCN_MARK" ]; then
+    touch "/opt/drupal/private/scn-died-$SCN_MARK"
+    echo "[converge] running database updates (scenario: killed once mid-update)"
+    exit 137
+  fi
   # Out of memory during converge (scenarios 11, 11b, 12): an allocation
   # that doubles a string until the container's memory limit kills it.
   hog='BEGIN { s = "xxxxxxxxxxxxxxxx"; while (1) s = s s }'
@@ -158,6 +166,14 @@ if [ "$tries" -lt 20 ]; then
       -c "SELECT length(repeat('x', 400000000))"
     rc=$?
     echo "[converge] FATAL: drush updatedb failed (exit $rc)" >&2
+    echo "[entrypoint] converge FAILED — starting server on the rolled-back state for inspection" >&2
+  elif [ -e "/opt/drupal/private/scn-boot-rolls-back-$SCN_MARK" ]; then
+    # converge.sh's own lines when an upgrade fails its health check and
+    # restores its snapshot (OSS Kerala's 0.38.0 update, 2026-12-12).
+    echo "[converge] running health check"
+    echo "[health] FAIL: front page returns HTTP 403 for an anonymous visitor (page.front = /node/2) — the site has no working front door" >&2
+    echo "[converge] upgrade failed — the converged site is not healthy"
+    echo "[converge] FATAL: rolled back to pre-upgrade snapshot" >&2
     echo "[entrypoint] converge FAILED — starting server on the rolled-back state for inspection" >&2
   elif [ -e "/opt/drupal/private/scn-boot-fails-$SCN_MARK" ]; then
     echo "[converge] FATAL: post-update health check failed (scenario build $SCN_MARK)" >&2
@@ -911,6 +927,18 @@ impl Site {
         self.flag(flag, mark);
     }
 
+    /// From now on build `mark`'s converge fails its health check and rolls
+    /// the database back, printing converge's real lines. Needs a running `app`.
+    pub fn roll_back_boot(&self, mark: &str) {
+        self.flag("scn-boot-rolls-back-", mark);
+    }
+
+    /// Build `mark`'s first boot dies (exit 137, as a converge the kernel
+    /// killed); the restart policy's next boot carries on. Needs a running `app`.
+    pub fn dies_once(&self, mark: &str) {
+        self.flag("scn-boot-dies-once-", mark);
+    }
+
     /// From now on build `mark` takes 20 s longer to boot (a long migration),
     /// then boots. Needs a running `app`.
     pub fn slow_boot(&self, mark: &str) {
@@ -1203,6 +1231,12 @@ impl Drop for Site {
             if tag.contains(PREFIX) {
                 let _ = try_docker(&["image", "rm", tag]);
             }
+        }
+        // The tag the Manager keeps the last Ready image under (its name holds
+        // this project's, so PREFIX).
+        let kept = aincient_core::last_ready::keep_tag(&self.stack);
+        if kept.contains(PREFIX) {
+            let _ = try_docker(&["image", "rm", &kept]);
         }
         for id in &self.image_ids {
             // Only once untagged by the loop above: an ID still tagged elsewhere stays.

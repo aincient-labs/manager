@@ -76,7 +76,8 @@ impl BootFailed {
 /// How often the wait looks at the containers and the app's log.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(5);
 
-const CHECKUP: &str = "Run a checkup (System → Troubleshoot, or `atelier doctor`) to see why.";
+pub(crate) const CHECKUP: &str =
+    "Run a checkup (System → Troubleshoot, or `atelier doctor`) to see why.";
 
 /// Docker's network for the site is half attached (review-tmp, 2026-11-14):
 /// a running container the network lists has no address on it, or the reverse.
@@ -166,6 +167,13 @@ fn lowercase_first(s: &str) -> String {
 /// and the entrypoint's `[entrypoint] converge succeeded`.
 const CONVERGE_SUCCEEDED: [&str; 2] = ["[converge] converge OK", "[entrypoint] converge succeeded"];
 
+/// Whether `log` (the app's run since it last started) shows a converge that
+/// finished well and none that failed after it: proof this image runs the data
+/// as it is now. A log with no converge lines at all proves nothing.
+pub(crate) fn converged_ok(log: &str) -> bool {
+    CONVERGE_SUCCEEDED.iter().any(|m| log.contains(m)) && boot_failure(log).is_none()
+}
+
 /// The part of the app's log after the last converge that succeeded: a later
 /// converge (doctor's re-converge repair, run inside the running container)
 /// settles an earlier failure, so its FATAL must not keep failing every later
@@ -199,9 +207,16 @@ pub(crate) fn boot_failure(log: &str) -> Option<String> {
     let said = if why.contains("database not reachable") {
         "Your site can't reach its database, so it couldn't finish starting.".to_string()
     } else if why.contains("rolled back to pre-upgrade snapshot") {
-        "The new version couldn't finish updating your site, so your site was put back \
-         the way it was before the update."
-            .to_string()
+        // Only the data was put back: the new version is what is running
+        // (DECISIONS 0562; an update goes back to the version the data matches,
+        // ops::roll_back_failed_update).
+        let reason = crate::last_ready::health_reason(log)
+            .map(|r| format!(" Why: {r}."))
+            .unwrap_or_default();
+        format!(
+            "The new version couldn't finish updating your site, so your pages and settings \
+             were put back as they were before it.{reason}"
+        )
     } else if why.contains("installed modules absent from this image") {
         format!(
             "This version is missing parts your site uses, so it left your site as it was ({why})."
@@ -904,6 +919,56 @@ pub(crate) fn services_now(stack: &Stack) -> Vec<ServiceRun> {
     inspect(&names).iter().map(Inspected::run).collect()
 }
 
+/// The `app` container as an update left it right after starting it: which
+/// container, how often its restart policy had restarted it, and when it last
+/// started. Compared at the end ([`restarted_since`]) to tell a converge that
+/// ran once from one killed and run again (review 2026-12-12, F2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppStart {
+    pub id: String,
+    pub restart_count: u64,
+    pub started_at: String,
+}
+
+/// [`AppStart`] of the site's `app` container now; `None` without one, or
+/// when Docker doesn't answer.
+pub(crate) fn app_start(stack: &Stack) -> Option<AppStart> {
+    let services = containers_of(stack, &["app"])?;
+    let names: Vec<&str> = services.iter().map(|(n, _)| n.as_str()).collect();
+    inspect(&names)
+        .into_iter()
+        .find(|i| i.service() == Some("app"))
+        .map(|i| AppStart {
+            id: i.id.clone(),
+            restart_count: i.restart_count,
+            started_at: i.state.started_at.clone(),
+        })
+}
+
+/// The [`AppStart`] to compare against after an update's `up`: `after_up` as
+/// read right after it, except that a container the `up` made (`before_up`
+/// was another one, or none) counts from zero restarts, so a converge that
+/// died and was restarted before `after_up` was read still shows.
+pub(crate) fn update_baseline(
+    before_up: Option<&AppStart>,
+    after_up: Option<AppStart>,
+) -> Option<AppStart> {
+    let after = after_up?;
+    if before_up.is_some_and(|b| b.id == after.id) {
+        return Some(after);
+    }
+    Some(AppStart {
+        restart_count: 0,
+        ..after
+    })
+}
+
+/// Whether `now` is another run than `before`: another container, a restart
+/// by its policy, or a start since.
+pub(crate) fn restarted_since(before: &AppStart, now: &AppStart) -> bool {
+    before != now
+}
+
 /// Seconds since the Unix epoch, as `docker events --since` takes them.
 pub(crate) fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
@@ -1110,6 +1175,76 @@ mod tests {
     /// fields this module reads, values as Docker gave them (env left out:
     /// it holds the site's secrets).
     const REVIEW_TMP_DB_DETACHED: &str = r#"[{"Name":"/atelier-review-tmp-db-1","State":{"Running":true,"StartedAt":"2026-11-14T17:57:37.553866251Z"},"HostConfig":{"NetworkMode":"atelier-review-tmp_default"},"Config":{"Labels":{"com.docker.compose.project":"atelier-review-tmp","com.docker.compose.service":"db"}},"NetworkSettings":{"Networks":{}}},{"Name":"/atelier-review-tmp-app-1","State":{"Running":true,"StartedAt":"2026-11-14T17:57:37.555892626Z"},"HostConfig":{"NetworkMode":"atelier-review-tmp_default"},"Config":{"Labels":{"com.docker.compose.project":"atelier-review-tmp","com.docker.compose.service":"app"}},"NetworkSettings":{"Networks":{"atelier-review-tmp_default":{"IPAddress":"192.168.158.3","Aliases":["atelier-review-tmp-app-1","app"],"NetworkID":"9ad2edbed3147a61e5420854a6e6228b583728faa6fe6bb3d351a39963dd844b"}}}}]"#;
+
+    #[test]
+    fn an_app_restarted_or_started_again_is_another_run() {
+        let before = AppStart {
+            id: "c1".into(),
+            restart_count: 0,
+            started_at: "2026-12-12T10:00:00Z".into(),
+        };
+        assert!(!restarted_since(&before, &before.clone()));
+        let policy = AppStart {
+            restart_count: 1,
+            ..before.clone()
+        };
+        assert!(restarted_since(&before, &policy));
+        let started = AppStart {
+            started_at: "2026-12-12T10:01:00Z".into(),
+            ..before.clone()
+        };
+        assert!(restarted_since(&before, &started));
+        let other = AppStart {
+            id: "c2".into(),
+            ..before.clone()
+        };
+        assert!(restarted_since(&before, &other));
+    }
+
+    #[test]
+    fn only_a_converge_that_said_so_proves_the_data() {
+        // Review 2026-12-12 (#4): an empty log, or one without converge lines,
+        // proves nothing.
+        assert!(converged_ok(
+            "[converge] converge OK — done\n[entrypoint] converge succeeded\n"
+        ));
+        assert!(!converged_ok(""));
+        assert!(!converged_ok("[entrypoint] starting the web server\n"));
+        assert!(!converged_ok(
+            "[converge] FATAL: rolled back to pre-upgrade snapshot\n\
+             [entrypoint] converge FAILED — starting server on the rolled-back state\n"
+        ));
+    }
+
+    #[test]
+    fn a_container_the_update_made_counts_from_zero_restarts() {
+        let old = AppStart {
+            id: "c1".into(),
+            restart_count: 3,
+            started_at: "t0".into(),
+        };
+        // Recreated, and already restarted once when it was first read.
+        let fresh = AppStart {
+            id: "c2".into(),
+            restart_count: 1,
+            started_at: "t2".into(),
+        };
+        let base = update_baseline(Some(&old), Some(fresh.clone())).unwrap();
+        assert_eq!(base.restart_count, 0);
+        assert!(restarted_since(&base, &fresh));
+        assert_eq!(
+            update_baseline(None, Some(fresh.clone()))
+                .unwrap()
+                .restart_count,
+            0
+        );
+        // The same container (nothing to recreate): as read.
+        assert_eq!(
+            update_baseline(Some(&old), Some(old.clone())),
+            Some(old.clone())
+        );
+        assert_eq!(update_baseline(Some(&old), None), None);
+    }
 
     #[test]
     fn a_container_that_lost_its_network_is_found_and_an_attached_one_is_not() {
@@ -1391,8 +1526,22 @@ mod tests {
         )
         .unwrap();
         assert!(
-            rolled.contains("put back the way it was before the update"),
+            rolled.contains("your pages and settings were put back as they were before it"),
             "{rolled}"
+        );
+        assert!(
+            !rolled.contains("the way it was"),
+            "never claims the version: {rolled}"
+        );
+        let with_reason = boot_failure(
+            "[health] FAIL: pending database updates remain after converge
+             [converge] FATAL: rolled back to pre-upgrade snapshot
+",
+        )
+        .unwrap();
+        assert!(
+            with_reason.contains("Why: some of the new version's database updates didn't finish."),
+            "{with_reason}"
         );
         assert_eq!(
             boot_failure("[converge] FATAL: post-install health check failed\n").unwrap(),

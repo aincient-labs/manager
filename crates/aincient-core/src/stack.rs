@@ -1086,6 +1086,16 @@ impl Stack {
     /// output: a pre-rename `…/atelier:edge` becomes [`LEGACY_DEFAULT_IMAGE`], which
     /// is then the very string the channel migration moves onto stable.
     pub fn prospective_image(&self) -> String {
+        // Held on its kept image after a failed update ([`Self::held_on_kept_image`]):
+        // the kept tag is no download, so what it heads for is the tag the
+        // update was heading for, else the channel it chose, else stable.
+        if self.held_on_kept_image() {
+            return self
+                .update_target()
+                .or_else(|| self.chosen_channel().and_then(Channel::image))
+                .or_else(|| Channel::Stable.image())
+                .unwrap_or_else(|| self.image());
+        }
         let image = self.image();
         let image = rename_legacy_repo(&image).unwrap_or(image);
         if self.chosen_channel().is_none() && image == LEGACY_DEFAULT_IMAGE {
@@ -1094,6 +1104,20 @@ impl Stack {
             }
         }
         image
+    }
+
+    /// Whether `.env` names this site's kept image (`atelier-keep/…`), as a
+    /// failed update leaves it until an update works ([`crate::last_ready`]).
+    /// That tag exists only on this computer: never pulled, never asked of a
+    /// registry.
+    pub fn held_on_kept_image(&self) -> bool {
+        let image = self.image();
+        let name = image.split('@').next().unwrap_or(&image);
+        let repo = match name.rsplit_once(':') {
+            Some((r, tag)) if !tag.contains('/') => r,
+            _ => name,
+        };
+        crate::last_ready::is_keep_repo(repo)
     }
 
     /// Whether [`migrate_default_channel`](Self::migrate_default_channel) would

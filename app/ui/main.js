@@ -2165,7 +2165,7 @@ const BACKUP_LABELS = {
   "before-channel-switch": "Before switching versions",
 };
 
-// "14 Nov 2026, 10:15 · 12 MB", led by why it was taken when the name says
+// "14 Nov 2026, 10:15 · Atelier 0.36.1 · 12 MB", led by why it was taken when the name says
 // ("Before update · …"). Names are `aincient-[label-]YYYYMMDD-HHMMSS[-N].tar.gz`
 // (the `aincient-` prefix is not part of the label: it read "Aincient before
 // update"); any other file (an imported one) keeps its name so it can still be
@@ -2174,6 +2174,9 @@ function backupText(b) {
   const d = new Date(b.modified_unix * 1000);
   const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   const parts = [`${fmtDay(d)}, ${time}`, fmtBytes(b.size_bytes)];
+  // The version of the data inside (the manifest's), which after a failed
+  // update is older than the version that was running.
+  if (b.version) parts.splice(1, 0, `Atelier ${b.version}`);
   const m = /^(?:aincient-)?(?:(.+?)-)?\d{8}-\d{6}(?:-\d+)?\.(?:tar\.gz|tgz)$/i.exec(b.name);
   if (!m) parts.push(b.name);
   else if (m[1]) {
