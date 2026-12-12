@@ -5489,10 +5489,11 @@ fn note_ready(stack: &Stack) {
     };
     keep_image(stack, &record.id);
     let before = crate::last_ready::read(stack);
-    // Same image, origin unreadable now (Docker without `Identity` on
-    // containerd): what was recorded when it could be told stays.
+    // Same image: where it was first recorded from stays. Read later, its
+    // origin can be unreadable (Docker without `Identity` on containerd) or
+    // poorer (the tag that kept a registry's port has moved on).
     let record = match &before {
-        Some(b) if b.id == record.id && record.image.is_none() => crate::last_ready::LastReady {
+        Some(b) if b.id == record.id && b.image.is_some() => crate::last_ready::LastReady {
             image: b.image.clone(),
             ..record
         },

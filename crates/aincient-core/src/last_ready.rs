@@ -157,7 +157,27 @@ pub fn registry_reference(
     store: Option<Store>,
     configured: &str,
 ) -> Option<String> {
-    let repos = inspected.pulled_from(store)?;
+    let mut repos = inspected.pulled_from(store)?;
+    if inspected.containerd(store) {
+        // `Identity.Pull` drops a registry's port (`localhost:5000/x` is
+        // recorded as `localhost/x`, Docker 29.10, checked on d34dwind
+        // 2026-12-12): the image's own name for it keeps the port.
+        let local: Vec<String> = inspected
+            .repo_digests
+            .iter()
+            .flatten()
+            .filter_map(|d| d.split_once('@').map(|(n, _)| n.to_string()))
+            .chain(inspected.tags().iter().map(|t| repo_of(t)))
+            .collect();
+        for r in &mut repos {
+            if let Some(named) = local
+                .iter()
+                .find(|n| !same_repository(n, r) && same_repository(&without_port(n), r))
+            {
+                *r = named.clone();
+            }
+        }
+    }
     let configured_repo = repo_of(configured);
     let repo = [IMAGE_REPO, LEGACY_IMAGE_REPO, configured_repo.as_str()]
         .iter()
@@ -179,6 +199,16 @@ pub fn registry_reference(
     digest
         .starts_with("sha256:")
         .then(|| format!("{repo}@{digest}"))
+}
+
+/// `repo` without a port on its registry host (`localhost:5000/x` → `localhost/x`).
+fn without_port(repo: &str) -> String {
+    match repo.split_once('/') {
+        Some((host, rest)) if host.contains(':') => {
+            format!("{}/{rest}", host.split(':').next().unwrap_or(host))
+        }
+        _ => repo.to_string(),
+    }
 }
 
 /// The repository part of an image reference (`repo:tag` or `repo@digest`).
@@ -373,6 +403,23 @@ mod tests {
         assert_eq!(
             registry_reference(&built, Some(Store::Containerd), "atelier-cms:dev"),
             None
+        );
+        // Docker 29.10's `Identity` for a pull from `localhost:35999` (d34dwind,
+        // 2026-12-12): the port is gone there, the image's own name keeps it.
+        let ported = inspected(
+            r#"[{"Id":"sha256:9db2","Descriptor":{},
+                "RepoTags":["localhost:35999/identcheck:x"],
+                "RepoDigests":["localhost:35999/identcheck@sha256:9db2"],
+                "Identity":{"Pull":[{"Repository":"docker.io/library/alpine"},
+                                    {"Repository":"localhost/identcheck"}]}}]"#,
+        );
+        assert_eq!(
+            registry_reference(
+                &ported,
+                Some(Store::Containerd),
+                "localhost:35999/identcheck:x"
+            ),
+            Some("localhost:35999/identcheck@sha256:9db2".to_string())
         );
         // No `Identity` (an older Docker on containerd): unknown, not guessed.
         let unknown =
