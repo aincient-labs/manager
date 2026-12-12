@@ -150,7 +150,10 @@ fn a_rollback_whose_image_is_gone_downloads_it_again_by_digest() {
         .image
         .clone()
         .expect("a pulled image is recorded by digest");
-    assert!(by_digest.starts_with(&format!("{}/{APP_REPO}@sha256:", registry.host)));
+    assert!(
+        by_digest.starts_with(&format!("{}/{APP_REPO}@sha256:", registry.host)),
+        "{by_digest}"
+    );
 
     // The next release fails its health check.
     site.roll_back_boot("b");
@@ -255,11 +258,12 @@ fn a_rollback_with_no_way_back_never_claims_the_old_version() {
     eprintln!("scenario 32c took {:.0?}", t.elapsed());
 }
 
-/// Waits until the `app` container's log says its converge failed.
+/// Waits until the `app` container's log says its converge failed (its stdout line:
+/// `docker logs` here returns stdout only).
 fn until_converge_failed(site: &Site) {
     for _ in 0..60 {
         let log = docker(&["logs", &site.container("app")]);
-        if log.contains("[converge] FATAL:") {
+        if log.contains("[converge] upgrade failed") {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
