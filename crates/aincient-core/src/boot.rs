@@ -167,6 +167,13 @@ fn lowercase_first(s: &str) -> String {
 /// and the entrypoint's `[entrypoint] converge succeeded`.
 const CONVERGE_SUCCEEDED: [&str; 2] = ["[converge] converge OK", "[entrypoint] converge succeeded"];
 
+/// Whether `log` (the app's run since it last started) shows a converge that
+/// finished well and none that failed after it: proof this image runs the data
+/// as it is now. A log with no converge lines at all proves nothing.
+pub(crate) fn converged_ok(log: &str) -> bool {
+    CONVERGE_SUCCEEDED.iter().any(|m| log.contains(m)) && boot_failure(log).is_none()
+}
+
 /// The part of the app's log after the last converge that succeeded: a later
 /// converge (doctor's re-converge repair, run inside the running container)
 /// settles an earlier failure, so its FATAL must not keep failing every later
@@ -1192,6 +1199,21 @@ mod tests {
             ..before.clone()
         };
         assert!(restarted_since(&before, &other));
+    }
+
+    #[test]
+    fn only_a_converge_that_said_so_proves_the_data() {
+        // Review 2026-12-12 (#4): an empty log, or one without converge lines,
+        // proves nothing.
+        assert!(converged_ok(
+            "[converge] converge OK — done\n[entrypoint] converge succeeded\n"
+        ));
+        assert!(!converged_ok(""));
+        assert!(!converged_ok("[entrypoint] starting the web server\n"));
+        assert!(!converged_ok(
+            "[converge] FATAL: rolled back to pre-upgrade snapshot\n\
+             [entrypoint] converge FAILED — starting server on the rolled-back state\n"
+        ));
     }
 
     #[test]

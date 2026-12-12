@@ -792,7 +792,7 @@ pub fn check_update(stack: &Stack) -> UpdateCheck {
             let mut plan = plan_route(from, target_image, target, None);
             // A resumed route must write its target, or a last single hop
             // would pull the waypoint `.env` names again.
-            plan.explicit_target = resumes.is_some();
+            plan.explicit_target = resumes.is_some() || stack.held_on_kept_image();
             check.plan = Some(plan);
         }
         check.unfinished = resumes.is_some();
@@ -852,6 +852,11 @@ fn live_update_target_with(
     registry_version: impl FnOnce(&str) -> Option<Version>,
 ) -> Option<String> {
     let target = stack.update_target()?;
+    // The only memory of where a site held on its kept image goes next: kept
+    // until an update works (review 2026-12-12).
+    if stack.held_on_kept_image() {
+        return Some(target);
+    }
     // Unknown is never stale: keep the route without asking the registry.
     let Some(running) = running.and_then(Version::parse) else {
         return Some(target);
@@ -939,7 +944,9 @@ pub fn plan_upgrade(stack: &Stack, to: Option<&str>) -> UpgradePlan {
             plan
         }
     };
-    plan.explicit_target = explicit_target;
+    // A site held on its kept image must have the plan's target written, or
+    // the update would pull the kept tag, which no registry has.
+    plan.explicit_target = explicit_target || stack.held_on_kept_image();
     plan
 }
 
@@ -1095,6 +1102,11 @@ pub fn install(stack: &Stack, opts: &InstallOptions, r: &mut dyn Reporter) -> Re
     }
     if opts.image.is_none() {
         announce_legacy_migrations(stack, r)?;
+        // Held on the kept image after a failed update: a reinstall pulls
+        // what it was heading for, as an update would.
+        if stack.held_on_kept_image() {
+            stack.set_image(&stack.prospective_image())?;
+        }
     }
     pull(stack, r)?;
     // Exempt from the erased-database refusal: an install lays the site down
@@ -1490,6 +1502,8 @@ fn run_upgrade(
 
     // The `app` container right after the update's `up` ([`WayBack::app_started`]).
     let app_started = std::cell::RefCell::new(None);
+    // Set once the update reached the database-server move ([`WayBack::past_ready`]).
+    let past_ready = std::cell::Cell::new(false);
     if !plan.is_stepped() {
         let heading_for = update_heading_for(stack, plan);
         retarget_single_hop(stack, plan)?;
@@ -1567,12 +1581,14 @@ fn run_upgrade(
             let mut ready = wait_until_ready(stack, READY_TIMEOUT, r).ready()?;
             if ready {
                 stack.clear_update_target();
+                past_ready.set(true);
                 ready = move_db_image(stack, r)?;
             }
             Ok(Updated::from_ready(ready))
         })();
         let done = keep_logs(stack, &touched, done, r);
         back.app_started = app_started.take();
+        back.past_ready = past_ready.get();
         let rolled = roll_back_failed_update(stack, &back, done, r);
         return settle_woken(stack, woke, rolled.done, rolled.still_booting, r);
     }
@@ -1684,6 +1700,7 @@ fn run_upgrade(
             }
         }
         stack.clear_update_target();
+        past_ready.set(true);
         let ready = move_db_image(stack, r)?;
         Ok(Updated::from_ready(ready))
     })();
@@ -1692,6 +1709,7 @@ fn run_upgrade(
     // which is the last Ready: a stepped route rolls back like a single hop.
     let mut back = way_back_after_hops(stack, back);
     back.app_started = app_started.take();
+    back.past_ready = past_ready.get();
     let rolled = roll_back_failed_update(stack, &back, done, r);
     settle_woken(stack, woke, rolled.done, rolled.still_booting, r)
 }
@@ -5538,7 +5556,7 @@ fn keep_image(stack: &Stack, id: &str) -> bool {
 /// What a failed update can go back to, settled before the download: the
 /// image the site was last Ready on, or, for a site never recorded (every site
 /// before 0.18.0), the image that runs now, but only once it is shown to have
-/// run this data ([`unrecorded_way_back`]).
+/// run this data ([`proven_running`]).
 #[derive(Debug, Clone)]
 struct WayBack {
     target: Option<crate::last_ready::LastReady>,
@@ -5550,7 +5568,12 @@ struct WayBack {
     recorded_before: Option<String>,
     /// The `app` container right after the update started it ([`boot::AppStart`]):
     /// a restart since means a second converge ran on what the first left (F2).
+    /// `None` once `up` ran means it couldn't be read: no rollback then either.
     app_started: Option<boot::AppStart>,
+    /// The new version answered and the update had moved on to the
+    /// database-server move ([`move_db_image`]): whatever failed then is no
+    /// failed update, and the data is the new version's (F7).
+    past_ready: bool,
 }
 
 /// [`WayBack`] for `stack`, keeping its image under the site's tag.
@@ -5559,7 +5582,25 @@ fn way_back(stack: &Stack, heading_for: &str) -> WayBack {
     let recorded_before = recorded.as_ref().map(|r| r.id.clone());
     // A record whose image is gone stays the target: the data matches it, and
     // a rollback that can't bring it back says so rather than picking another.
-    let target = recorded.or_else(|| unrecorded_way_back(stack));
+    let running = running_image_id(stack);
+    let target = match recorded {
+        // The site runs another image than the record names. The record is
+        // stale when that image converged the data since (an update whose wait
+        // ran out, a `compose up` outside the Manager): going back to the
+        // record would run older code on newer data. It still holds when the
+        // running image's own converge failed (OSS Kerala's shape), unless the
+        // database names another version than the record (review 2026-12-12).
+        Some(r) if running.as_deref().is_some_and(|id| id != r.id) => proven_running(stack)
+            .or_else(|| {
+                let norm = |v: &str| v.trim().trim_start_matches('v').to_string();
+                match (data_version(stack), r.version.as_deref()) {
+                    (Some(d), Some(v)) if norm(&d) != norm(v) => None,
+                    _ => Some(r),
+                }
+            }),
+        Some(r) => Some(r),
+        None => proven_running(stack),
+    };
     if let Some(t) = &target {
         if image_id(&t.id).is_some() {
             keep_image(stack, &t.id);
@@ -5570,21 +5611,21 @@ fn way_back(stack: &Stack, heading_for: &str) -> WayBack {
         heading_for: heading_for.to_string(),
         recorded_before,
         app_started: None,
+        past_ready: false,
     }
 }
 
-/// A site with no record: the image it runs now, but only when that image is
-/// shown to run its data. Its last boot converged without failing, or the
-/// database says it was last converged by this image's version. OSS Kerala ran
-/// 0.37.0 on 0.36.1 data after its own failed converge; going back to that
-/// would re-run the failing upgrade (F3, review 2026-12-12).
-fn unrecorded_way_back(stack: &Stack) -> Option<crate::last_ready::LastReady> {
+/// The image the site runs now, but only when it is shown to run its data:
+/// its last boot printed a converge that succeeded and no failure after it
+/// ([`boot::converged_ok`]), or the database says it was last converged by
+/// this image's version. OSS Kerala ran 0.37.0 on 0.36.1 data after its own
+/// failed converge; going back to that would re-run the failing upgrade (F3,
+/// review 2026-12-12).
+fn proven_running(stack: &Stack) -> Option<crate::last_ready::LastReady> {
     let id = running_image_id(stack)?;
     let record = last_ready_of(stack, &id)?;
     let log = boot::look(stack, false).log;
-    let converged = log
-        .as_deref()
-        .is_some_and(|l| boot::boot_failure(l).is_none());
+    let converged = log.as_deref().is_some_and(boot::converged_ok);
     let same_version = || {
         let norm = |v: &str| v.trim().trim_start_matches('v').to_string();
         matches!(
@@ -5738,6 +5779,9 @@ fn roll_back_failed_update(
     let Err(e) = done else {
         return done.into();
     };
+    if way_back.past_ready {
+        return Err(e).into();
+    }
     let Some(failed) = e.downcast_ref::<boot::BootFailed>() else {
         return Err(e).into();
     };
@@ -5772,10 +5816,13 @@ fn roll_back_failed_update(
     // converge's, which snapshotted whatever the first left. The data's state
     // is unknown, so nothing is changed back (F2).
     let restarted = match (&way_back.app_started, boot::app_start(stack)) {
-        (Some(before), now) => now.is_none_or(|now| boot::restarted_since(before, &now)),
-        (None, _) => false,
+        (Some(before), now) => now
+            .is_none_or(|now| boot::restarted_since(before, &now))
+            .then_some("your site restarted while it was updating"),
+        // Read right after `up`, and Docker didn't answer: unknown is no.
+        (None, _) => Some("whether your site restarted while it was updating couldn't be checked"),
     };
-    if restarted {
+    if let Some(restarted) = restarted {
         let failed = boot::BootFailed(said.clone());
         // Out of memory or Docker's network: the window's buttons match the
         // original words, so they stay.
@@ -5785,10 +5832,10 @@ fn roll_back_failed_update(
             String::new()
         };
         return Err(boot::BootFailed(format!(
-            "{} couldn't finish, and your site restarted while it was updating, so it can't be \
-             told whether your pages and settings are as they were before it. Nothing was \
-             changed back: your site still runs the new version.{keep} Run a checkup (System → \
-             Troubleshoot, or `atelier doctor`) before anything else.{tail}",
+            "{} couldn't finish, and {restarted}, so it can't be told whether your pages and \
+             settings are as they were before it. Nothing was changed back: your site still runs \
+             the new version.{keep} Run a checkup (System → Troubleshoot, or `atelier doctor`) \
+             before anything else.{tail}",
             capitalise(&new),
         ))
         .into())
@@ -8797,6 +8844,7 @@ mod rollback_tests {
             heading_for: "ghcr.io/aincient-labs/atelier-cms:latest".into(),
             recorded_before: Some("sha256:a".into()),
             app_started: None,
+            past_ready: false,
         };
         // No hop answered: still the first.
         last_ready::write(&stack, &first).unwrap();
@@ -8859,6 +8907,33 @@ mod rollback_tests {
             after_wake(Woke::Started, wake_outcome(&failed, true)),
             AfterWake::Leave
         );
+    }
+
+    #[test]
+    fn a_site_held_on_its_kept_image_heads_for_its_target_never_the_kept_tag() {
+        // Review 2026-12-12 (#2): the kept tag exists only here, so planning,
+        // checking or reinstalling from it would pull what no registry has.
+        let dir = std::env::temp_dir().join(format!("atelier-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut stack = Stack::at(&dir);
+        stack.project = Some("blog".into());
+        let latest = "ghcr.io/aincient-labs/atelier-cms:latest";
+        stack.set_image(&last_ready::keep_tag(&stack)).unwrap();
+        assert!(stack.held_on_kept_image());
+        stack.set_update_target(latest).unwrap();
+        assert_eq!(stack.prospective_image(), latest);
+        // Never dropped as stale while held: it is the only memory of the tag.
+        assert_eq!(
+            super::live_update_target_with(&stack, Some("9.9.9"), |_| None),
+            Some(latest.to_string())
+        );
+        // Lost anyway: the channel's tag, never the kept one.
+        stack.clear_update_target();
+        assert_eq!(stack.prospective_image(), latest);
+        stack.set_image(latest).unwrap();
+        assert!(!stack.held_on_kept_image());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
