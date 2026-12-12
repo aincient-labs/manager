@@ -139,6 +139,14 @@ if [ "$tries" -lt 20 ]; then
     echo "[converge] running database updates (scenario: a slow migration)"
     sleep 20
   fi
+  # A converge killed once mid-update (scenario 32e): this run dies as the
+  # kernel's OOM killer would end it, the restart policy starts the next.
+  if [ -e "/opt/drupal/private/scn-boot-dies-once-$SCN_MARK" ] \
+     && [ ! -e "/opt/drupal/private/scn-died-$SCN_MARK" ]; then
+    touch "/opt/drupal/private/scn-died-$SCN_MARK"
+    echo "[converge] running database updates (scenario: killed once mid-update)"
+    exit 137
+  fi
   # Out of memory during converge (scenarios 11, 11b, 12): an allocation
   # that doubles a string until the container's memory limit kills it.
   hog='BEGIN { s = "xxxxxxxxxxxxxxxx"; while (1) s = s s }'
@@ -923,6 +931,12 @@ impl Site {
     /// the database back, printing converge's real lines. Needs a running `app`.
     pub fn roll_back_boot(&self, mark: &str) {
         self.flag("scn-boot-rolls-back-", mark);
+    }
+
+    /// Build `mark`'s first boot dies (exit 137, as a converge the kernel
+    /// killed); the restart policy's next boot carries on. Needs a running `app`.
+    pub fn dies_once(&self, mark: &str) {
+        self.flag("scn-boot-dies-once-", mark);
     }
 
     /// From now on build `mark` takes 20 s longer to boot (a long migration),

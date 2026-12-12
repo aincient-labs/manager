@@ -11,6 +11,12 @@
 //!
 //! The failing builds print converge's real lines for a rolled-back upgrade
 //! ([`Site::roll_back_boot`]), so the health check's reason reaches the message.
+//!
+//! `.env` is pinned to the kept tag on both image stores: a `repo@sha256:…`
+//! pin failed on the containerd store once the tag moved on (d34dwind,
+//! 2026-12-12, review F1). 32d and 32e are the review's F3 and F2: no way
+//! back that isn't shown to run the data, and none after a converge that ran
+//! twice.
 
 use std::time::Instant;
 
@@ -183,7 +189,18 @@ fn a_rollback_whose_image_is_gone_downloads_it_again_by_digest() {
         a,
         "downloaded again by digest"
     );
-    assert_eq!(site.stack.image(), by_digest, "pinned by digest");
+    let kept = last_ready::keep_tag(&site.stack);
+    assert_eq!(
+        site.stack.image(),
+        kept,
+        "pinned by the kept tag, not the digest"
+    );
+    assert_eq!(docker(&["image", "inspect", "-f", "{{.Id}}", &kept]), a);
+    assert_eq!(
+        last_ready::read(&site.stack).and_then(|r| r.image),
+        Some(by_digest),
+        "the record keeps where to download it from"
+    );
     assert_eq!(site.stack.update_target(), Some(remote.clone()));
     eprintln!("scenario 32b took {:.0?}", t.elapsed());
 }
@@ -236,4 +253,93 @@ fn a_rollback_with_no_way_back_never_claims_the_old_version() {
         "nothing pinned to an image that isn't there"
     );
     eprintln!("scenario 32c took {:.0?}", t.elapsed());
+}
+
+/// Waits until the `app` container's log says its converge failed.
+fn until_converge_failed(site: &Site) {
+    for _ in 0..60 {
+        let log = docker(&["logs", &site.container("app")]);
+        if log.contains("[converge] FATAL:") {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    panic!("the app's converge never failed");
+}
+
+#[test]
+#[ignore = "real Docker: cargo test -p aincient-core --test scenarios -- --ignored --test-threads=1"]
+fn a_site_with_no_record_never_goes_back_to_a_build_that_failed_its_data() {
+    // Scenario 32d (review F3): every site's first update has no record. OSS
+    // Kerala then ran a build whose own converge had failed (0.37.0 on 0.36.1
+    // data); that build is no way back.
+    let t = Instant::now();
+    let mut site = Site::new("rollback-unrecorded");
+    let (app, _a) = site.build_app("app", "a");
+    site.scaffold(&app, Template::Current);
+    site.local_images();
+    site.up_ready();
+    site.roll_back_boot("b");
+    let (_, b) = site.build_app("app", "b");
+    site.compose(&["up", "-d"]);
+    assert_eq!(site.inspect("app", "{{.Image}}"), b);
+    until_converge_failed(&site);
+    std::fs::remove_file(last_ready::path(&site.stack)).expect("the record");
+
+    site.roll_back_boot("c");
+    let (_, c) = site.build_app("app", "c");
+    let said = failure(ops::update_with(
+        &site.stack,
+        &UpdateOptions { no_backup: true },
+        &mut Feed::default(),
+    ));
+    assert!(
+        said.contains(
+            "there was no earlier version on this computer known to run your site's data"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("back on"), "{said}");
+    assert_eq!(site.inspect("app", "{{.Image}}"), c, "not back on {b}");
+    assert_eq!(site.stack.image(), app, "nothing pinned");
+    eprintln!("scenario 32d took {:.0?}", t.elapsed());
+}
+
+#[test]
+#[ignore = "real Docker: cargo test -p aincient-core --test scenarios -- --ignored --test-threads=1"]
+fn a_converge_that_ran_twice_is_never_rolled_back() {
+    // Scenario 32e (review F2): a converge killed mid-update and started again
+    // by the restart policy. The second one's "rolled back" restored a snapshot
+    // of what the first left, so the data's state is unknown.
+    let t = Instant::now();
+    let mut site = Site::new("rollback-restarted");
+    let (app, _a) = site.build_app("app", "a");
+    site.scaffold(&app, Template::Current);
+    site.local_images();
+    site.up_ready();
+    site.roll_back_boot("b");
+    site.dies_once("b");
+    let (_, b) = site.build_app("app", "b");
+    let said = failure(ops::update_with(
+        &site.stack,
+        &UpdateOptions { no_backup: true },
+        &mut Feed::default(),
+    ));
+    assert!(
+        said.contains("your site restarted while it was updating"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was changed back"), "{said}");
+    assert!(
+        !said.contains("back on") && !said.contains("were put back"),
+        "{said}"
+    );
+    assert!(
+        site.inspect("app", "{{.RestartCount}}") != "0",
+        "the restart policy ran it again"
+    );
+    assert_eq!(site.inspect("app", "{{.Image}}"), b, "left as it is");
+    assert_eq!(site.stack.image(), app, ".env untouched");
+    assert_eq!(site.stack.update_target(), None);
+    eprintln!("scenario 32e took {:.0?}", t.elapsed());
 }

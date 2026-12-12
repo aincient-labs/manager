@@ -912,6 +912,56 @@ pub(crate) fn services_now(stack: &Stack) -> Vec<ServiceRun> {
     inspect(&names).iter().map(Inspected::run).collect()
 }
 
+/// The `app` container as an update left it right after starting it: which
+/// container, how often its restart policy had restarted it, and when it last
+/// started. Compared at the end ([`restarted_since`]) to tell a converge that
+/// ran once from one killed and run again (review 2026-12-12, F2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppStart {
+    pub id: String,
+    pub restart_count: u64,
+    pub started_at: String,
+}
+
+/// [`AppStart`] of the site's `app` container now; `None` without one, or
+/// when Docker doesn't answer.
+pub(crate) fn app_start(stack: &Stack) -> Option<AppStart> {
+    let services = containers_of(stack, &["app"])?;
+    let names: Vec<&str> = services.iter().map(|(n, _)| n.as_str()).collect();
+    inspect(&names)
+        .into_iter()
+        .find(|i| i.service() == Some("app"))
+        .map(|i| AppStart {
+            id: i.id.clone(),
+            restart_count: i.restart_count,
+            started_at: i.state.started_at.clone(),
+        })
+}
+
+/// The [`AppStart`] to compare against after an update's `up`: `after_up` as
+/// read right after it, except that a container the `up` made (`before_up`
+/// was another one, or none) counts from zero restarts, so a converge that
+/// died and was restarted before `after_up` was read still shows.
+pub(crate) fn update_baseline(
+    before_up: Option<&AppStart>,
+    after_up: Option<AppStart>,
+) -> Option<AppStart> {
+    let after = after_up?;
+    if before_up.is_some_and(|b| b.id == after.id) {
+        return Some(after);
+    }
+    Some(AppStart {
+        restart_count: 0,
+        ..after
+    })
+}
+
+/// Whether `now` is another run than `before`: another container, a restart
+/// by its policy, or a start since.
+pub(crate) fn restarted_since(before: &AppStart, now: &AppStart) -> bool {
+    before != now
+}
+
 /// Seconds since the Unix epoch, as `docker events --since` takes them.
 pub(crate) fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
@@ -1118,6 +1168,61 @@ mod tests {
     /// fields this module reads, values as Docker gave them (env left out:
     /// it holds the site's secrets).
     const REVIEW_TMP_DB_DETACHED: &str = r#"[{"Name":"/atelier-review-tmp-db-1","State":{"Running":true,"StartedAt":"2026-11-14T17:57:37.553866251Z"},"HostConfig":{"NetworkMode":"atelier-review-tmp_default"},"Config":{"Labels":{"com.docker.compose.project":"atelier-review-tmp","com.docker.compose.service":"db"}},"NetworkSettings":{"Networks":{}}},{"Name":"/atelier-review-tmp-app-1","State":{"Running":true,"StartedAt":"2026-11-14T17:57:37.555892626Z"},"HostConfig":{"NetworkMode":"atelier-review-tmp_default"},"Config":{"Labels":{"com.docker.compose.project":"atelier-review-tmp","com.docker.compose.service":"app"}},"NetworkSettings":{"Networks":{"atelier-review-tmp_default":{"IPAddress":"192.168.158.3","Aliases":["atelier-review-tmp-app-1","app"],"NetworkID":"9ad2edbed3147a61e5420854a6e6228b583728faa6fe6bb3d351a39963dd844b"}}}}]"#;
+
+    #[test]
+    fn an_app_restarted_or_started_again_is_another_run() {
+        let before = AppStart {
+            id: "c1".into(),
+            restart_count: 0,
+            started_at: "2026-12-12T10:00:00Z".into(),
+        };
+        assert!(!restarted_since(&before, &before.clone()));
+        let policy = AppStart {
+            restart_count: 1,
+            ..before.clone()
+        };
+        assert!(restarted_since(&before, &policy));
+        let started = AppStart {
+            started_at: "2026-12-12T10:01:00Z".into(),
+            ..before.clone()
+        };
+        assert!(restarted_since(&before, &started));
+        let other = AppStart {
+            id: "c2".into(),
+            ..before.clone()
+        };
+        assert!(restarted_since(&before, &other));
+    }
+
+    #[test]
+    fn a_container_the_update_made_counts_from_zero_restarts() {
+        let old = AppStart {
+            id: "c1".into(),
+            restart_count: 3,
+            started_at: "t0".into(),
+        };
+        // Recreated, and already restarted once when it was first read.
+        let fresh = AppStart {
+            id: "c2".into(),
+            restart_count: 1,
+            started_at: "t2".into(),
+        };
+        let base = update_baseline(Some(&old), Some(fresh.clone())).unwrap();
+        assert_eq!(base.restart_count, 0);
+        assert!(restarted_since(&base, &fresh));
+        assert_eq!(
+            update_baseline(None, Some(fresh.clone()))
+                .unwrap()
+                .restart_count,
+            0
+        );
+        // The same container (nothing to recreate): as read.
+        assert_eq!(
+            update_baseline(Some(&old), Some(old.clone())),
+            Some(old.clone())
+        );
+        assert_eq!(update_baseline(Some(&old), None), None);
+    }
 
     #[test]
     fn a_container_that_lost_its_network_is_found_and_an_attached_one_is_not() {

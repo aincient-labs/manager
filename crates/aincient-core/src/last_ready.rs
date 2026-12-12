@@ -11,16 +11,21 @@
 //!
 //! The record (`<home>/.last-ready`) is written every time a wait for the site
 //! ends Ready (an install, a start, an update, a restore); the image is tagged
-//! `atelier-keep/<project>:last-ready` at the same moment, so neither the
-//! clean-up after another site's update nor a moving tag (`:latest`) takes the
-//! way back away. The tag moves on with the next Ready, which leaves the older
-//! image untagged for the clean-up to take.
+//! `atelier-keep/<project>-<hash>:last-ready` at the same moment, so neither
+//! the clean-up after another site's update nor a moving tag (`:latest`) takes
+//! the way back away. The tag moves on with the next Ready, which leaves the
+//! older image untagged for the clean-up to take. After a rollback `.env` names
+//! that tag (one pin form on both image stores); the recorded registry digest
+//! is only where a removed image is downloaded again from.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use sha2::{Digest, Sha256};
+
+use crate::image_origin::{same_repository, Inspected, Store};
 use crate::stack::{Stack, IMAGE_REPO, LEGACY_IMAGE_REPO};
 
 /// Where the record lives in a site's home.
@@ -38,21 +43,28 @@ const KEEP_TAG: &str = "last-ready";
 pub struct LastReady {
     /// Docker's image ID (`sha256:…`).
     pub id: String,
-    /// `repo@sha256:…`, when the image came from a registry: what `.env` is
-    /// pinned to after a rollback, and what is pulled again if the image is gone.
-    /// `None` for a build made on this computer.
+    /// `repo@sha256:…`, when the image came from a registry: what is pulled
+    /// again if the image is gone (then tagged [`keep_tag`] again). `None` for
+    /// a build made on this computer, or when its origin can't be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The kept tag it carries ([`keep_tag`]), so a tag named by an older
+    /// scheme is still known to be this site's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     /// `org.opencontainers.image.version` of that image, when it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 }
 
 impl LastReady {
-    /// What `.env` names to run it: the digest when there is one (it can be
-    /// pulled again), the kept tag otherwise.
+    /// What `.env` names to run it: always the kept tag. A digest reference
+    /// would do on the classic image store only: on the containerd store
+    /// `repo@sha256:…` resolves only while an image of that repository still
+    /// carries the digest, which ends when the tag moves on ("No such image",
+    /// scenario 32 on d34dwind, 2026-12-12).
     pub fn reference(&self, stack: &Stack) -> String {
-        self.image.clone().unwrap_or_else(|| keep_tag(stack))
+        keep_tag(stack)
     }
 
     /// Its version for a sentence: "0.36.1", or "the version it ran before".
@@ -87,14 +99,18 @@ pub fn write(stack: &Stack, r: &LastReady) -> Result<()> {
     std::fs::rename(&tmp, &p).with_context(|| format!("could not write {}", p.display()))
 }
 
-/// `atelier-keep/<project>:last-ready`. A compose project name allows `_`
-/// and a trailing `-`, a repository path component neither, so both are
-/// folded away.
+/// `atelier-keep/<project>-<hash>:last-ready`. A compose project name allows
+/// `_` and a trailing `-`, a repository path component neither, so both are
+/// folded away; the first 8 hex digits of the exact name's SHA-256 keep two
+/// projects that fold alike (`my_site`, `my-site`) apart.
 pub fn keep_tag(stack: &Stack) -> String {
-    format!(
-        "{KEEP_REPO}/{}:{KEEP_TAG}",
-        keep_name(&stack.project_name())
-    )
+    keep_tag_for(&stack.project_name())
+}
+
+fn keep_tag_for(project: &str) -> String {
+    let hash = Sha256::digest(project.as_bytes());
+    let short: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{KEEP_REPO}/{}-{short}:{KEEP_TAG}", keep_name(project))
 }
 
 fn keep_name(project: &str) -> String {
@@ -129,29 +145,49 @@ pub fn is_keep_repo(repo: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The `repo@sha256:…` to record from an image's `RepoDigests`: Atelier's
-/// own repository first (an image pulled under two names lists both), then the
-/// repository `.env` names, then any.
-pub fn pick_repo_digest(repo_digests: &[String], configured: &str) -> Option<String> {
-    let repo_of = |d: &String| d.split('@').next().unwrap_or_default().to_string();
-    let configured_repo = {
-        let name = configured.split('@').next().unwrap_or(configured);
-        match name.rsplit_once(':') {
-            Some((r, tag)) if !tag.contains('/') => r.to_string(),
-            _ => name.to_string(),
-        }
-    };
-    let ours = |d: &&String| {
-        let r = repo_of(d);
-        r == IMAGE_REPO || r == LEGACY_IMAGE_REPO
-    };
-    repo_digests
+/// The `repo@sha256:…` an image can be pulled again as: one of the
+/// repositories it was really pulled from ([`Inspected::pulled_from`]: on the
+/// containerd store `RepoDigests` lists every local name, a kept tag and local
+/// builds included) with its registry digest ([`Inspected::registry_digest`]).
+/// Atelier's repository first, then its retired name, then the repository
+/// `.env` names, then any it was pulled from. `None` for a local build, or when
+/// the origin can't be told (a containerd store on a Docker without `Identity`).
+pub fn registry_reference(
+    inspected: &Inspected,
+    store: Option<Store>,
+    configured: &str,
+) -> Option<String> {
+    let repos = inspected.pulled_from(store)?;
+    let configured_repo = repo_of(configured);
+    let repo = [IMAGE_REPO, LEGACY_IMAGE_REPO, configured_repo.as_str()]
         .iter()
-        .find(ours)
-        .or_else(|| repo_digests.iter().find(|d| repo_of(d) == configured_repo))
-        .or_else(|| repo_digests.first())
-        .filter(|d| d.contains("@sha256:"))
-        .cloned()
+        .find_map(|want| repos.iter().find(|r| same_repository(r, want)))
+        .or_else(|| repos.first())?;
+    let digest = if inspected.containerd(store) {
+        inspected.registry_digest(store)?
+    } else {
+        // Classic store: the digest this repository lists (an image pulled
+        // under two names lists one per name).
+        inspected
+            .repo_digests
+            .iter()
+            .flatten()
+            .filter_map(|d| d.split_once('@'))
+            .find(|(name, _)| same_repository(name, repo))
+            .map(|(_, d)| d.to_string())?
+    };
+    digest
+        .starts_with("sha256:")
+        .then(|| format!("{repo}@{digest}"))
+}
+
+/// The repository part of an image reference (`repo:tag` or `repo@digest`).
+fn repo_of(image: &str) -> String {
+    let name = image.split('@').next().unwrap_or(image);
+    match name.rsplit_once(':') {
+        Some((r, tag)) if !tag.contains('/') => r.to_string(),
+        _ => name.to_string(),
+    }
 }
 
 /// The health check's verdict in a converge log: the last `[health] FAIL:`
@@ -237,19 +273,35 @@ mod tests {
     #[test]
     fn the_keep_tag_is_a_valid_repository_for_every_project_name() {
         for (project, want) in [
-            ("atelier", "atelier-keep/atelier:last-ready"),
-            (
-                "atelier-oss-kerala",
-                "atelier-keep/atelier-oss-kerala:last-ready",
-            ),
-            ("my-stack-", "atelier-keep/my-stack:last-ready"),
-            ("a__b", "atelier-keep/a-b:last-ready"),
-            ("---", "atelier-keep/atelier:last-ready"),
+            ("atelier", "atelier-keep/atelier-"),
+            ("atelier-oss-kerala", "atelier-keep/atelier-oss-kerala-"),
+            ("my-stack-", "atelier-keep/my-stack-"),
+            ("a__b", "atelier-keep/a-b-"),
+            ("---", "atelier-keep/atelier-"),
         ] {
             let mut s = Stack::at("/tmp/x");
             s.project = Some(project.to_string());
-            assert_eq!(keep_tag(&s), want, "{project}");
+            let tag = keep_tag(&s);
+            let (repo, t) = tag.rsplit_once(':').unwrap();
+            assert_eq!(t, "last-ready", "{project}");
+            let hash = repo
+                .strip_prefix(want)
+                .unwrap_or_else(|| panic!("{project}: {tag}"));
+            assert!(
+                hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+                "{project}: {tag}"
+            );
+            assert!(is_keep_repo(repo), "{tag}");
         }
+    }
+
+    #[test]
+    fn projects_that_fold_alike_keep_different_tags() {
+        // `my_site` and `my-site` are two compose projects (two sites), but
+        // both fold to `my-site` (review 2026-12-12, F6).
+        assert_ne!(keep_tag_for("my_site"), keep_tag_for("my-site"));
+        assert_ne!(keep_tag_for("blog-"), keep_tag_for("blog"));
+        assert_eq!(keep_tag_for("blog"), keep_tag_for("blog"));
     }
 
     #[test]
@@ -259,22 +311,76 @@ mod tests {
         assert!(!is_keep_repo(IMAGE_REPO));
     }
 
+    fn inspected(json: &str) -> Inspected {
+        crate::image_origin::parse(json).unwrap().remove(0)
+    }
+
     #[test]
     fn the_recorded_digest_prefers_atelier_then_the_configured_repository() {
-        let ours = format!("{IMAGE_REPO}@sha256:aaa");
-        let mirror = "registry.example/atelier-cms@sha256:aaa".to_string();
+        // Classic store: `RepoDigests` are the pulls, one per repository.
+        let classic = inspected(&format!(
+            r#"[{{"Id":"sha256:1","RepoDigests":["registry.example/atelier-cms@sha256:bbb",
+                "{IMAGE_REPO}@sha256:aaa"]}}]"#
+        ));
         assert_eq!(
-            pick_repo_digest(&[mirror.clone(), ours.clone()], "x:latest"),
-            Some(ours)
+            registry_reference(&classic, Some(Store::Classic), "x:latest"),
+            Some(format!("{IMAGE_REPO}@sha256:aaa"))
+        );
+        let mirror = inspected(
+            r#"[{"Id":"sha256:1","RepoDigests":["other.example/x@sha256:ccc",
+                "registry.example/atelier-cms@sha256:bbb"]}]"#,
         );
         assert_eq!(
-            pick_repo_digest(
-                std::slice::from_ref(&mirror),
+            registry_reference(
+                &mirror,
+                Some(Store::Classic),
                 "registry.example/atelier-cms:latest"
             ),
-            Some(mirror)
+            Some("registry.example/atelier-cms@sha256:bbb".to_string())
         );
-        assert_eq!(pick_repo_digest(&[], "x"), None);
+        // The retired name before an unrelated repository (F8).
+        let legacy = inspected(&format!(
+            r#"[{{"Id":"sha256:1","RepoDigests":["other.example/x@sha256:ccc",
+                "{LEGACY_IMAGE_REPO}@sha256:ddd"]}}]"#
+        ));
+        assert_eq!(
+            registry_reference(&legacy, Some(Store::Classic), "y:1"),
+            Some(format!("{LEGACY_IMAGE_REPO}@sha256:ddd"))
+        );
+        // A local build has no pull.
+        let local = inspected(r#"[{"Id":"sha256:1","RepoDigests":[]}]"#);
+        assert_eq!(registry_reference(&local, Some(Store::Classic), "x"), None);
+    }
+
+    #[test]
+    fn on_containerd_a_kept_tag_is_never_taken_for_the_registry() {
+        // Containerd lists every local name as a "digest", the kept tag
+        // included; only `Identity.Pull` says where it came from (F1).
+        let pulled = inspected(&format!(
+            r#"[{{"Id":"sha256:abc","Descriptor":{{}},
+                "RepoDigests":["atelier-keep/blog-1234abcd@sha256:abc","{IMAGE_REPO}@sha256:abc"],
+                "Identity":{{"Pull":[{{"Repository":"{IMAGE_REPO}"}}]}}}}]"#
+        ));
+        assert_eq!(
+            registry_reference(&pulled, Some(Store::Containerd), "atelier-keep/blog:x"),
+            Some(format!("{IMAGE_REPO}@sha256:abc"))
+        );
+        let built = inspected(
+            r#"[{"Id":"sha256:abc","Descriptor":{},
+                "RepoDigests":["atelier-keep/blog-1234abcd@sha256:abc","atelier-cms@sha256:abc"],
+                "Identity":{"Build":[{"Ref":"x"}]}}]"#,
+        );
+        assert_eq!(
+            registry_reference(&built, Some(Store::Containerd), "atelier-cms:dev"),
+            None
+        );
+        // No `Identity` (an older Docker on containerd): unknown, not guessed.
+        let unknown =
+            inspected(r#"[{"Id":"sha256:abc","Descriptor":{},"RepoDigests":["x@sha256:abc"]}]"#);
+        assert_eq!(
+            registry_reference(&unknown, Some(Store::Containerd), "x:1"),
+            None
+        );
     }
 
     #[test]
@@ -287,11 +393,13 @@ mod tests {
         let r = LastReady {
             id: "sha256:1".into(),
             image: Some(format!("{IMAGE_REPO}@sha256:d237")),
+            tag: Some(keep_tag(&s)),
             version: Some("0.36.1".into()),
         };
         write(&s, &r).unwrap();
         assert_eq!(read(&s), Some(r.clone()));
-        assert_eq!(r.reference(&s), format!("{IMAGE_REPO}@sha256:d237"));
+        // Run by the kept tag on both stores, even with a registry digest (F1).
+        assert_eq!(r.reference(&s), keep_tag(&s));
         assert_eq!(r.named(), "0.36.1");
         std::fs::write(path(&s), "{nope").unwrap();
         assert!(read(&s).is_none());
@@ -305,9 +413,11 @@ mod tests {
         let r = LastReady {
             id: "sha256:1".into(),
             image: None,
+            tag: None,
             version: None,
         };
-        assert_eq!(r.reference(&s), "atelier-keep/blog:last-ready");
+        assert_eq!(r.reference(&s), keep_tag(&s));
+        assert!(r.reference(&s).starts_with("atelier-keep/blog-"));
         assert_eq!(r.named(), "the version it ran before");
     }
 

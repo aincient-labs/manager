@@ -1488,13 +1488,16 @@ fn run_upgrade(
     refresh_compose(stack, r);
     let files_changed = stack_files(stack) != files_before;
 
+    // The `app` container right after the update's `up` ([`WayBack::app_started`]).
+    let app_started = std::cell::RefCell::new(None);
     if !plan.is_stepped() {
+        let heading_for = update_heading_for(stack, plan);
         retarget_single_hop(stack, plan)?;
         // Download first: the backup and the restart are only worth their time
         // when the download brought something new.
         let running = running_image_id(stack);
         // Settled before the download moves the tag ([`WayBack`]).
-        let back = way_back(stack, &plan.target_image);
+        let mut back = way_back(stack, &heading_for);
         pull(stack, r)?;
         let need = update_need(
             running.as_deref(),
@@ -1535,7 +1538,7 @@ fn run_upgrade(
                 Ok(Updated::Booting)
             })();
             let done = keep_logs(stack, &touched, done, r);
-            return settle_woken(stack, woke, done, r);
+            return settle_woken(stack, woke, done, false, r);
         }
         let woke = wake_for_update(stack, engine_state.as_deref(), opts, r)?;
         let done = (|| -> Result<Updated> {
@@ -1555,7 +1558,12 @@ fn run_upgrade(
                 ))?;
             }
             touched.set(true);
+            let before_up = boot::app_start(stack);
             up_updating(stack, r)?;
+            app_started.replace(boot::update_baseline(
+                before_up.as_ref(),
+                boot::app_start(stack),
+            ));
             let mut ready = wait_until_ready(stack, READY_TIMEOUT, r).ready()?;
             if ready {
                 stack.clear_update_target();
@@ -1564,8 +1572,9 @@ fn run_upgrade(
             Ok(Updated::from_ready(ready))
         })();
         let done = keep_logs(stack, &touched, done, r);
-        let done = roll_back_failed_update(stack, &back, done, r);
-        return settle_woken(stack, woke, done, r);
+        back.app_started = app_started.take();
+        let rolled = roll_back_failed_update(stack, &back, done, r);
+        return settle_woken(stack, woke, rolled.done, rolled.still_booting, r);
     }
 
     // A stepped route is the case where a snapshot is least optional: it is longer,
@@ -1574,7 +1583,7 @@ fn run_upgrade(
     // running the old image again. Best effort, like the channel-switch snapshot —
     // converge's own per-hop rollback is the guarantee; this is the belt.
     let total = plan.steps.len();
-    let back = way_back(stack, &plan.target_image);
+    let back = way_back(stack, &update_heading_for(stack, plan));
     let woke = wake_for_update(stack, engine_state.as_deref(), opts, r)?;
     let done = (|| -> Result<Updated> {
         if !opts.no_backup && status(stack).running {
@@ -1628,7 +1637,12 @@ fn run_upgrade(
             stack.set_image(&step.image)?;
             pull(stack, &mut hop)?;
             touched.set(true);
+            let before_up = boot::app_start(stack);
             up_updating(stack, &mut hop)?;
+            app_started.replace(boot::update_baseline(
+                before_up.as_ref(),
+                boot::app_start(stack),
+            ));
             let ready = match wait_until_ready(stack, READY_TIMEOUT, &mut hop) {
                 Boot::Ready => true,
                 Boot::Booting => false,
@@ -1676,9 +1690,22 @@ fn run_upgrade(
     let done = keep_logs(stack, &touched, done, r);
     // A hop's converge that failed leaves the data on the last hop that worked,
     // which is the last Ready: a stepped route rolls back like a single hop.
-    let back = way_back_after_hops(stack, back);
-    let done = roll_back_failed_update(stack, &back, done, r);
-    settle_woken(stack, woke, done, r)
+    let mut back = way_back_after_hops(stack, back);
+    back.app_started = app_started.take();
+    let rolled = roll_back_failed_update(stack, &back, done, r);
+    settle_woken(stack, woke, rolled.done, rolled.still_booting, r)
+}
+
+/// What a failed update's pin remembers as its target ([`WayBack::heading_for`]):
+/// the image the owner named (or an unfinished route's), else the tag `.env`
+/// follows now. Never the prospective image: that may carry a legacy channel
+/// move the owner just declined (F9, review 2026-12-12).
+fn update_heading_for(stack: &Stack, plan: &UpgradePlan) -> String {
+    if plan.explicit_target {
+        plan.target_image.clone()
+    } else {
+        stack.image()
+    }
 }
 
 /// A failed update that had touched the containers saves every service's
@@ -1940,6 +1967,16 @@ fn after_wake(woke: Woke, outcome: Result<bool, ()>) -> AfterWake {
     }
 }
 
+/// How an update came out, for [`after_wake`]: `Ok(ready)`, or failed. A
+/// failed update whose way back is still booting the old version counts as
+/// booting: resting it would cut that boot short (F5, review 2026-12-12).
+fn wake_outcome(done: &Result<Updated>, still_booting: bool) -> Result<bool, ()> {
+    if still_booting {
+        return Ok(false);
+    }
+    done.as_ref().map(|u| u.ready()).map_err(|_| ())
+}
+
 /// Hand back the update's result `done`, after putting a site it woke from rest
 /// back to rest ([`after_wake`]), whether the update worked or not. Best effort:
 /// a site left awake is still a working site.
@@ -1947,9 +1984,10 @@ fn settle_woken(
     stack: &Stack,
     woke: Woke,
     done: Result<Updated>,
+    still_booting: bool,
     r: &mut dyn Reporter,
 ) -> Result<Updated> {
-    match after_wake(woke, done.as_ref().map(|u| u.ready()).map_err(|_| ())) {
+    match after_wake(woke, wake_outcome(&done, still_booting)) {
         AfterWake::Leave => {}
         AfterWake::StayAwake => {
             r.log("The site stays awake until it has finished booting; Stop puts it back to rest.")
@@ -4749,6 +4787,7 @@ pub fn snapshot_manifest(file: &Path) -> Option<SnapshotManifest> {
     let mut chunk = [0u8; 4096];
     let parsed = loop {
         match stdout.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => break serde_json::from_slice::<SnapshotManifest>(&buf).ok(),
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
@@ -4772,12 +4811,14 @@ pub fn snapshot_manifest(file: &Path) -> Option<SnapshotManifest> {
 /// site doesn't answer or no release has converged it.
 fn data_version(stack: &Stack) -> Option<String> {
     let mut c = compose(stack);
-    c.args(["exec", "-T", "app"])
-        .args(DRUSH)
-        .args(["state:get", "aincient.appliance_version"]);
+    c.args(["exec", "-T", "app"]).args(DRUSH).args([
+        "state:get",
+        "aincient.appliance_version",
+        "--format=string",
+    ]);
     let v = try_capture(c)?;
-    let v = v.trim();
-    (!v.is_empty() && !v.contains(' ')).then(|| v.to_string())
+    let v = v.trim().trim_matches('"');
+    (!v.is_empty() && v != "null" && !v.contains(char::is_whitespace)).then(|| v.to_string())
 }
 
 /// A human-readable warning when a snapshot was taken on a different image than
@@ -5141,7 +5182,13 @@ pub fn list_backups(stack: &Stack) -> Vec<Backup> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let version = snapshot_manifest(&path).and_then(|m| m.version_of_data());
+        // Only the Manager's own bundles, whose first member is the manifest:
+        // `tar` reads any other archive whole looking for one.
+        let version = name
+            .starts_with("aincient-")
+            .then(|| snapshot_manifest(&path))
+            .flatten()
+            .and_then(|m| m.version_of_data());
         out.push(Backup {
             name,
             path: path.to_string_lossy().into_owned(),
@@ -5437,64 +5484,81 @@ fn note_ready(stack: &Stack) {
     let Some(id) = running_image_id(stack) else {
         return;
     };
-    let Some(inspected) = crate::image_origin::inspect(&id) else {
+    let Some(record) = last_ready_of(stack, &id) else {
         return;
     };
-    let record = crate::last_ready::LastReady {
-        image: crate::last_ready::pick_repo_digest(
-            inspected.repo_digests.as_deref().unwrap_or_default(),
-            &stack.image(),
-        ),
-        version: probe_of(&inspected).version,
-        id,
-    };
     keep_image(stack, &record.id);
-    if crate::last_ready::read(stack).as_ref() != Some(&record) {
+    let before = crate::last_ready::read(stack);
+    // Same image, origin unreadable now (Docker without `Identity` on
+    // containerd): what was recorded when it could be told stays.
+    let record = match &before {
+        Some(b) if b.id == record.id && record.image.is_none() => crate::last_ready::LastReady {
+            image: b.image.clone(),
+            ..record
+        },
+        _ => record,
+    };
+    if before.as_ref() != Some(&record) {
         let _ = crate::last_ready::write(stack, &record);
     }
 }
 
-/// Tag image `id` as this site's kept image (`atelier-keep/<project>:last-ready`),
-/// moving the tag off any older one. Best effort.
-fn keep_image(stack: &Stack, id: &str) {
+/// The [`crate::last_ready::LastReady`] for image `id` as this computer has it:
+/// its registry origin read for the store Docker uses (F1, review 2026-12-12),
+/// its version label, and the site's kept tag.
+fn last_ready_of(stack: &Stack, id: &str) -> Option<crate::last_ready::LastReady> {
+    let inspected = crate::image_origin::inspect(id)?;
+    Some(crate::last_ready::LastReady {
+        image: crate::last_ready::registry_reference(
+            &inspected,
+            crate::image_origin::store(),
+            &stack.image(),
+        ),
+        tag: Some(crate::last_ready::keep_tag(stack)),
+        version: probe_of(&inspected).version,
+        id: id.to_string(),
+    })
+}
+
+/// Tag image `id` as this site's kept image ([`crate::last_ready::keep_tag`]),
+/// moving the tag off any older one. Whether the tag names `id` afterwards.
+fn keep_image(stack: &Stack, id: &str) -> bool {
     let tag = crate::last_ready::keep_tag(stack);
     if image_id(&tag).as_deref() == Some(id) {
-        return;
+        return true;
     }
     let mut c = docker::docker();
     // scenario: update_that_rolls_back_returns_to_the_last_ready_version
     c.args(["tag", id, &tag]);
     let _ = docker::try_capture_empty_ok(c);
+    image_id(&tag).as_deref() == Some(id)
 }
 
 /// What a failed update can go back to, settled before the download: the
 /// image the site was last Ready on, or, for a site never recorded (every site
-/// before 0.18.0), the image that ran before this update, whose data match is
-/// unproven until it answers.
+/// before 0.18.0), the image that runs now, but only once it is shown to have
+/// run this data ([`unrecorded_way_back`]).
 #[derive(Debug, Clone)]
 struct WayBack {
     target: Option<crate::last_ready::LastReady>,
     /// What the update was heading for (a channel tag or a version), kept as the
     /// update target while `.env` is pinned to the way back.
     heading_for: String,
+    /// The image recorded Ready when the update started: a failing image
+    /// recorded since answered during this update (F7).
+    recorded_before: Option<String>,
+    /// The `app` container right after the update started it ([`boot::AppStart`]):
+    /// a restart since means a second converge ran on what the first left (F2).
+    app_started: Option<boot::AppStart>,
 }
 
 /// [`WayBack`] for `stack`, keeping its image under the site's tag.
 fn way_back(stack: &Stack, heading_for: &str) -> WayBack {
+    let recorded = crate::last_ready::read(stack);
+    let recorded_before = recorded.as_ref().map(|r| r.id.clone());
     // A record whose image is gone stays the target: the data matches it, and
     // a rollback that can't bring it back says so rather than picking another.
-    let target = crate::last_ready::read(stack).or_else(|| {
-        let id = running_image_id(stack)?;
-        let inspected = crate::image_origin::inspect(&id)?;
-        Some(crate::last_ready::LastReady {
-            image: crate::last_ready::pick_repo_digest(
-                inspected.repo_digests.as_deref().unwrap_or_default(),
-                &stack.image(),
-            ),
-            version: probe_of(&inspected).version,
-            id,
-        })
-    });
+    let target = recorded.or_else(|| unrecorded_way_back(stack));
     if let Some(t) = &target {
         if image_id(&t.id).is_some() {
             keep_image(stack, &t.id);
@@ -5503,7 +5567,31 @@ fn way_back(stack: &Stack, heading_for: &str) -> WayBack {
     WayBack {
         target,
         heading_for: heading_for.to_string(),
+        recorded_before,
+        app_started: None,
     }
+}
+
+/// A site with no record: the image it runs now, but only when that image is
+/// shown to run its data. Its last boot converged without failing, or the
+/// database says it was last converged by this image's version. OSS Kerala ran
+/// 0.37.0 on 0.36.1 data after its own failed converge; going back to that
+/// would re-run the failing upgrade (F3, review 2026-12-12).
+fn unrecorded_way_back(stack: &Stack) -> Option<crate::last_ready::LastReady> {
+    let id = running_image_id(stack)?;
+    let record = last_ready_of(stack, &id)?;
+    let log = boot::look(stack, false).log;
+    let converged = log
+        .as_deref()
+        .is_some_and(|l| boot::boot_failure(l).is_none());
+    let same_version = || {
+        let norm = |v: &str| v.trim().trim_start_matches('v').to_string();
+        matches!(
+            (data_version(stack), record.version.as_deref()),
+            (Some(d), Some(v)) if norm(&d) == norm(v)
+        )
+    };
+    (converged || same_version()).then_some(record)
 }
 
 /// A stepped route's [`WayBack`] once its hops ran: a hop that answered Ready
@@ -5579,6 +5667,59 @@ fn version_named(image: &str) -> Option<String> {
         .map(|v| v.trim_start_matches('v').to_string())
 }
 
+/// `docker pull <image>` of the version a failed update goes back to.
+fn pull_app_image(image: &str, r: &mut dyn Reporter) -> Result<()> {
+    let mut c = docker::docker();
+    // scenario: a_rollback_whose_image_is_gone_downloads_it_again_by_digest
+    c.args(["pull", image]);
+    run_step(c, "download your site's previous version", r)
+}
+
+/// How [`roll_back_failed_update`] came out: the update's result, and whether
+/// the site is still booting on the version it went back to (a site woken
+/// from rest then stays awake, F5).
+struct RolledBack {
+    done: Result<Updated>,
+    still_booting: bool,
+}
+
+impl From<Result<Updated>> for RolledBack {
+    fn from(done: Result<Updated>) -> Self {
+        RolledBack {
+            done,
+            still_booting: false,
+        }
+    }
+}
+
+/// "<New> couldn't finish. Your pages and settings were put back as they were
+/// before it, but <detail> Why the update failed: <why>. …" — a failed update
+/// whose way back didn't end with the old version answering.
+fn not_back_text(new: &str, detail: &str, why: &str, tail: &str) -> String {
+    format!(
+        "{} couldn't finish. Your pages and settings were put back as they were before it, \
+         but {detail} Why the update failed: {why}. Run a checkup (System → Troubleshoot, or \
+         `atelier doctor`) for the next step.{tail}",
+        capitalise(new),
+    )
+}
+
+/// The detail when the old version's own boot failed with `how`. Docker's
+/// network or Docker stopping keep their exact words, which the window
+/// matches to offer its Restart Docker button ([`boot::BootFailed::needs_docker_restart`], F4).
+fn old_failed_detail(old: &str, how: &str) -> String {
+    let how = how.replace(boot::CHECKUP, "");
+    let how = how.trim();
+    if how.contains(boot::NETWORK_STUCK) || how.contains(boot::DOCKER_STOPPED) {
+        format!("your site couldn't start on its previous version ({old}). {how}")
+    } else {
+        format!(
+            "your site couldn't start on its previous version ({old}): {}",
+            lowercase_first(how)
+        )
+    }
+}
+
 /// After an update whose converge failed (its database already put back by
 /// converge): run the image the data matches again ([`WayBack`]), pin `.env`
 /// to it until the next update that works, and say only what was verified
@@ -5592,48 +5733,78 @@ fn roll_back_failed_update(
     way_back: &WayBack,
     done: Result<Updated>,
     r: &mut dyn Reporter,
-) -> Result<Updated> {
+) -> RolledBack {
     let Err(e) = done else {
-        return done;
+        return done.into();
     };
-    if e.downcast_ref::<boot::BootFailed>().is_none() {
-        return Err(e);
+    let Some(failed) = e.downcast_ref::<boot::BootFailed>() else {
+        return Err(e).into();
+    };
+    let failed_id = running_image_id(stack);
+    // The failing image answered Ready during this update (it was recorded
+    // since): what failed came after its converge, a database-server move.
+    // Not a failed update, and its data is that image's (F7).
+    let recorded_now = crate::last_ready::read(stack).map(|r| r.id);
+    if failed_id.is_some() && recorded_now == failed_id && recorded_now != way_back.recorded_before
+    {
+        return Err(e).into();
     }
     let Some(log) = boot::look(stack, false).log else {
-        return Err(e);
+        return Err(e).into();
     };
     if !converge_failed_for_version(&log) {
-        return Err(e);
+        return Err(e).into();
     }
-    let saved = e.downcast_ref::<boot::BootFailed>().and_then(|f| {
-        f.0.find("The services' logs")
-            .map(|at| f.0[at..].to_string())
-    });
-    let failed_id = running_image_id(stack);
+    let text = failed.0.clone();
+    let (said, tail) = match text.find("The services' logs") {
+        Some(at) => (text[..at].trim().to_string(), format!(" {}", &text[at..])),
+        None => (text.trim().to_string(), String::new()),
+    };
     let new = failed_id
         .as_deref()
         .and_then(version_named)
         .map(|v| format!("the update to {v}"))
         .unwrap_or_else(|| "the update".to_string());
     let why = converge_reason(&log);
-    let tail = saved.map(|s| format!(" {s}")).unwrap_or_default();
-    let not_back = |detail: &str| -> anyhow::Error {
-        boot::BootFailed(format!(
-            "{} couldn't finish. Your pages and settings were put back as they were before \
-             it, but {detail} Why the update failed: {why}. Run a checkup (System → \
-             Troubleshoot, or `atelier doctor`) for the next step.{tail}",
+    // The app restarted while the update waited (a converge killed and run
+    // again by the restart policy): the "rolled back" in the log is the second
+    // converge's, which snapshotted whatever the first left. The data's state
+    // is unknown, so nothing is changed back (F2).
+    let restarted = match (&way_back.app_started, boot::app_start(stack)) {
+        (Some(before), now) => now.is_none_or(|now| boot::restarted_since(before, &now)),
+        (None, _) => false,
+    };
+    if restarted {
+        let failed = boot::BootFailed(said.clone());
+        // Out of memory or Docker's network: the window's buttons match the
+        // original words, so they stay.
+        let keep = if failed.out_of_memory() || failed.needs_docker_restart() {
+            format!(" {said}")
+        } else {
+            String::new()
+        };
+        return Err(boot::BootFailed(format!(
+            "{} couldn't finish, and your site restarted while it was updating, so it can't be \
+             told whether your pages and settings are as they were before it. Nothing was \
+             changed back: your site still runs the new version.{keep} Run a checkup (System → \
+             Troubleshoot, or `atelier doctor`) before anything else.{tail}",
             capitalise(&new),
         ))
-        .into()
+        .into())
+        .into();
+    }
+    let not_back = |detail: &str| -> anyhow::Error {
+        boot::BootFailed(not_back_text(&new, detail, &why, &tail)).into()
     };
     let Some(target) = way_back.target.clone() else {
         return Err(not_back(
             "your site still runs the new version: there was no earlier version on this \
-             computer to go back to.",
-        ));
+             computer known to run your site's data.",
+        ))
+        .into();
     };
     if failed_id.as_deref() == Some(target.id.as_str()) {
-        return Err(not_back("your site couldn't start on this version."));
+        return Err(not_back("your site couldn't start on this version.")).into();
     }
     let old = target.named();
     r.stage(
@@ -5641,23 +5812,28 @@ fn roll_back_failed_update(
         &format!("The update couldn't finish. Going back to {old}…"),
         None,
     );
-    // The image itself: kept under the site's tag, or pulled again by digest.
+    // The image itself: kept under the site's tag, or pulled again by digest
+    // and tagged again. `.env` always names the kept tag (F1).
     if image_id(&target.id).is_none() {
         let pulled = target.image.as_deref().is_some_and(|image| {
             r.log(&format!(
                 "{old} is no longer on this computer; downloading it again ({image})."
             ));
-            pull_db_image(image, r).is_ok()
+            pull_app_image(image, r).is_ok()
         });
-        if !pulled {
+        if !pulled || image_id(&target.id).is_none() {
             return Err(not_back(&format!(
                 "{old} is no longer on this computer and couldn't be downloaded, so your site \
                  still runs the new version.",
-            )));
+            )))
+            .into();
         }
-        if let Some(id) = image_id(target.image.as_deref().unwrap_or_default()) {
-            keep_image(stack, &id);
-        }
+    }
+    if !keep_image(stack, &target.id) {
+        return Err(not_back(&format!(
+            "{old} couldn't be set aside for your site, so your site still runs the new version.",
+        )))
+        .into();
     }
     // Pinned until an update works: the next `up` on the moving tag would land
     // on the failing version again. The tag it was heading for is remembered.
@@ -5668,8 +5844,23 @@ fn roll_back_failed_update(
         return Err(not_back(&format!(
             "its settings couldn't be changed back to {old} ({pin:#}), so your site still runs \
              the new version."
-        )));
+        )))
+        .into();
     }
+    // The old version's own boot failing leaves its logs too.
+    let saved_again = |r: &mut dyn Reporter| -> String {
+        match crate::update_logs::save(stack) {
+            Ok(path) => {
+                let words = format!(
+                    " The services' logs from going back to {old} are saved in {}.",
+                    path.display()
+                );
+                r.log(words.trim());
+                words
+            }
+            Err(_) => String::new(),
+        }
+    };
     let back = up_updating(stack, r).map(|()| wait_until_ready(stack, READY_TIMEOUT, r));
     match back {
         Ok(Boot::Ready) => Err(boot::BootFailed(format!(
@@ -5677,18 +5868,30 @@ fn roll_back_failed_update(
              Update again once that is fixed.{tail}",
             capitalise(&new)
         ))
-        .into()),
-        Ok(Boot::Booting) => Err(not_back(&format!(
-            "your site hadn't finished starting on {old} when the wait ran out. Give it a \
-             minute, then open it."
-        ))),
-        Ok(Boot::Failed(how)) => Err(not_back(&format!(
-            "your site couldn't start on its previous version ({old}): {}",
-            lowercase_first(how.replace(boot::CHECKUP, "").trim())
-        ))),
-        Err(up) => Err(not_back(&format!(
-            "your site couldn't be started on its previous version ({old}): {up:#}."
-        ))),
+        .into())
+        .into(),
+        Ok(Boot::Booting) => RolledBack {
+            done: Err(not_back(&format!(
+                "your site hadn't finished starting on {old} when the wait ran out. Give it a \
+                 minute, then open it."
+            ))),
+            still_booting: true,
+        },
+        Ok(Boot::Failed(how)) => {
+            let more = saved_again(r);
+            Err(not_back(&format!(
+                "{}{more}",
+                old_failed_detail(&old, &how)
+            )))
+            .into()
+        }
+        Err(up) => {
+            let more = saved_again(r);
+            Err(not_back(&format!(
+                "your site couldn't be started on its previous version ({old}): {up:#}.{more}"
+            )))
+            .into()
+        }
     }
 }
 
@@ -8523,7 +8726,12 @@ mod tests {
 
 #[cfg(test)]
 mod rollback_tests {
-    use super::{converge_failed_for_version, converge_reason, way_back_after_hops, WayBack};
+    use super::{
+        after_wake, converge_failed_for_version, converge_reason, not_back_text, old_failed_detail,
+        update_heading_for, wake_outcome, way_back_after_hops, AfterWake, Updated, UpgradePlan,
+        WayBack, Woke,
+    };
+    use crate::boot::{self, BootFailed};
     use crate::last_ready::{self, LastReady};
     use crate::stack::Stack;
 
@@ -8580,11 +8788,14 @@ mod rollback_tests {
         let first = LastReady {
             id: "sha256:a".into(),
             image: None,
+            tag: None,
             version: Some("0.36.1".into()),
         };
         let before = WayBack {
             target: Some(first.clone()),
             heading_for: "ghcr.io/aincient-labs/atelier-cms:latest".into(),
+            recorded_before: Some("sha256:a".into()),
+            app_started: None,
         };
         // No hop answered: still the first.
         last_ready::write(&stack, &first).unwrap();
@@ -8594,6 +8805,7 @@ mod rollback_tests {
         let hop = LastReady {
             id: "sha256:b".into(),
             image: None,
+            tag: None,
             version: Some("0.37.0".into()),
         };
         last_ready::write(&stack, &hop).unwrap();
@@ -8601,6 +8813,79 @@ mod rollback_tests {
         assert_eq!(after.target, Some(hop));
         assert_eq!(
             after.heading_for,
+            "ghcr.io/aincient-labs/atelier-cms:latest"
+        );
+        // What the update started from stays, for telling a hop's own Ready
+        // from the image that was there before (F7).
+        assert_eq!(after.recorded_before.as_deref(), Some("sha256:a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_versions_docker_trouble_keeps_the_restart_docker_button() {
+        // F4: the window matches these words exactly; lowercasing their first
+        // letter hid the button.
+        for how in [boot::NETWORK_STUCK, boot::DOCKER_STOPPED] {
+            let detail = old_failed_detail("0.36.1", &format!("{how} {}", boot::CHECKUP));
+            let text = not_back_text("the update to 0.38.0", &detail, "why", "");
+            assert!(BootFailed(text.clone()).needs_docker_restart(), "{text}");
+            assert_eq!(text.matches("Run a checkup").count(), 1, "{text}");
+        }
+        let other = old_failed_detail("0.36.1", "Your site can't reach its database.");
+        assert_eq!(
+            other,
+            "your site couldn't start on its previous version (0.36.1): your site can't reach its database."
+        );
+    }
+
+    #[test]
+    fn a_site_woken_for_an_update_stays_awake_while_its_old_version_boots() {
+        // F5: the update failed, but going back is still booting.
+        let failed: anyhow::Result<Updated> = Err(anyhow::anyhow!("failed"));
+        assert_eq!(
+            after_wake(Woke::FromRest, wake_outcome(&failed, true)),
+            AfterWake::StayAwake
+        );
+        assert_eq!(
+            after_wake(Woke::FromRest, wake_outcome(&failed, false)),
+            AfterWake::Rest
+        );
+        assert_eq!(
+            after_wake(Woke::FromRest, wake_outcome(&Ok(Updated::Ready), false)),
+            AfterWake::Rest
+        );
+        assert_eq!(
+            after_wake(Woke::Started, wake_outcome(&failed, true)),
+            AfterWake::Leave
+        );
+    }
+
+    #[test]
+    fn a_pin_remembers_the_configured_tag_not_a_declined_channel_move() {
+        // F9: a channel plan's target is the prospective image, which may be a
+        // legacy `:edge` → `:latest` move the owner declined.
+        let dir = std::env::temp_dir().join(format!("atelier-heading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stack = Stack::at(&dir);
+        stack
+            .set_image("ghcr.io/aincient-labs/atelier-cms:edge")
+            .unwrap();
+        let mut plan = UpgradePlan {
+            from: None,
+            target_image: "ghcr.io/aincient-labs/atelier-cms:latest".into(),
+            steps: Vec::new(),
+            problem: None,
+            explicit_target: false,
+        };
+        assert_eq!(
+            update_heading_for(&stack, &plan),
+            "ghcr.io/aincient-labs/atelier-cms:edge"
+        );
+        // A named (or resumed) target is the one to remember.
+        plan.explicit_target = true;
+        assert_eq!(
+            update_heading_for(&stack, &plan),
             "ghcr.io/aincient-labs/atelier-cms:latest"
         );
         let _ = std::fs::remove_dir_all(&dir);

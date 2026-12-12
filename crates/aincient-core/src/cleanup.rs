@@ -310,7 +310,11 @@ fn stack_needs(stack: &Stack) -> Vec<String> {
     refs.push(pinned_tag(&stack.project_name()));
     // The image a failed update goes back to ([`crate::last_ready`]).
     refs.push(crate::last_ready::keep_tag(stack));
-    refs.extend(crate::last_ready::read(stack).map(|r| r.id));
+    if let Some(r) = crate::last_ready::read(stack) {
+        // A tag an older naming gave it is the site's too.
+        refs.extend(r.tag);
+        refs.push(r.id);
+    }
     refs
 }
 
