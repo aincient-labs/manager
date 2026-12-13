@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A `LICENSE` file: the CLI and the desktop app are GPL-2.0-or-later, as `Cargo.toml` has always said
+  (the repository had no licence text until now).
+
 ## [0.18.0] - 2026-12-12
 
 ### Added

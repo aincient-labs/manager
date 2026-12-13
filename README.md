@@ -422,3 +422,7 @@ Then add these repo Actions secrets (Settings → Secrets and variables → Acti
 | `APPLE_API_KEY` | Key ID (e.g. `XXXXXXXXXX`) |
 | `APPLE_API_KEY_BASE64` | base64 of the `.p8` key (workflow decodes it to a file) |
 | `KEYCHAIN_PASSWORD` | *(optional)* any string; auto-generated if unset |
+
+## License
+
+GPL-2.0-or-later, the same as Atelier CMS. See [`LICENSE`](./LICENSE).
