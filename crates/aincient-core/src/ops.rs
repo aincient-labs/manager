@@ -2359,6 +2359,7 @@ pub fn switch_channel(
 /// login problem).
 fn pull(stack: &Stack, r: &mut dyn Reporter) -> Result<()> {
     guard_missing_extensions(stack, r)?;
+    warn_new_same_name_pairs(stack, r);
     r.stage(
         Stage::Pull,
         "Pulling the latest appliance image…",
@@ -2517,6 +2518,120 @@ fn guard_missing_extensions(stack: &Stack, r: &mut dyn Reporter) -> Result<()> {
         missing.join(", "),
         if missing.len() == 1 { "it" } else { "them" },
     )
+}
+
+/// Warn (never block) when the image about to be pulled brings a built-in
+/// component whose short name a pack component on this site already has — "a
+/// new same-name pair" (D-05). The pull goes ahead either way: this returns
+/// nothing and only talks to the reporter (`log`, so the CLI prints it and the
+/// GUI shows it in the progress feed). Every absence stands aside silently, as
+/// in [`guard_missing_extensions`]: a site that isn't running, a drush without
+/// `atelier:components`, an image without the label, no packs.
+fn warn_new_same_name_pairs(stack: &Stack, r: &mut dyn Reporter) {
+    let Some(site) = site_components(stack) else {
+        return;
+    };
+    // Nothing to compare without a pack on the site: skip the registry trip.
+    if site.iter().all(|c| c.provider == "atelier") {
+        return;
+    }
+    let Some(target) = remote_probe(&stack.image()).ok().and_then(|p| p.components) else {
+        return;
+    };
+    for line in pair_warning_lines(&new_pairs(&target, &site)) {
+        r.log(&line);
+    }
+}
+
+/// One component as `drush atelier:components` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct SiteComponent {
+    provider: String,
+    name: String,
+}
+
+/// A built-in name the target brings that a pack on the site already uses.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Pair {
+    name: String,
+    /// The pack providers (sorted, deduped) that have a component of that name.
+    packs: Vec<String>,
+}
+
+/// The pairs this update would create: a name in the target's built-ins that a
+/// non-`atelier` component on the site has, and that the site doesn't already
+/// have as an `atelier` built-in (that pair exists; the owner has seen it).
+fn new_pairs(target_builtins: &[String], site: &[SiteComponent]) -> Vec<Pair> {
+    let mut names: Vec<&String> = target_builtins.iter().collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|n| {
+            !site
+                .iter()
+                .any(|c| c.provider == "atelier" && &c.name == *n)
+        })
+        .filter_map(|n| {
+            let mut packs: Vec<String> = site
+                .iter()
+                .filter(|c| c.provider != "atelier" && &c.name == n)
+                .map(|c| c.provider.clone())
+                .collect();
+            packs.sort();
+            packs.dedup();
+            (!packs.is_empty()).then(|| Pair {
+                name: n.clone(),
+                packs,
+            })
+        })
+        .collect()
+}
+
+/// The warning, header first and one line per pair; empty when there is none.
+fn pair_warning_lines(pairs: &[Pair]) -> Vec<String> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "Heads-up: this update adds same-name components. It will still go ahead.".to_string(),
+    ];
+    lines.extend(pairs.iter().map(|p| {
+        format!(
+            "New in this update: Atelier's built-in \"{}\" has the same name as your pack's ({}). \
+             Your pages keep the pack's; choose per pair in Site → Components → Same-name components.",
+            p.name,
+            p.packs.join(", ")
+        )
+    }));
+    lines
+}
+
+/// Parse `drush atelier:components` output (`{"components":[{"provider":…,
+/// "name":…},…]}`). `None` for anything else — a command-not-found message
+/// included — because unknown must never read as "no components".
+fn parse_site_components(out: &str) -> Option<Vec<SiteComponent>> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        components: Vec<SiteComponent>,
+    }
+    let start = out.find('{')?;
+    serde_json::from_str::<Doc>(out.get(start..)?.trim())
+        .ok()
+        .map(|d| d.components)
+}
+
+/// The site's components, read through drush in the running container. `None`
+/// when the site isn't running or the command is missing, failing or unparseable.
+fn site_components(stack: &Stack) -> Option<Vec<SiteComponent>> {
+    if !status(stack).running {
+        return None;
+    }
+    let mut c = compose(stack);
+    c.args(["exec", "-T", "app"])
+        .args(DRUSH)
+        .arg("atelier:components");
+    parse_site_components(&docker::probe_unbounded(c).ok()?)
 }
 
 /// The [`EXTENSIONS_LABEL`] of the image the `app` container is actually running,
@@ -5461,6 +5576,11 @@ const FLOOR_LABEL: &str = "dev.atelier.upgrade.min-from";
 /// and on local builds; absence is "unknown", never "ships nothing".
 const EXTENSIONS_LABEL: &str = "dev.atelier.extensions";
 
+/// The label listing the short names of an image's built-in components,
+/// comma-separated and sorted. Read from the registry for the same reason as
+/// [`EXTENSIONS_LABEL`]; absent or empty is "unknown" (older or local images).
+const COMPONENTS_LABEL: &str = "dev.atelier.components";
+
 /// What an image says about itself, from either side of the pull.
 #[derive(Debug, Default, Clone)]
 struct ImageProbe {
@@ -5473,6 +5593,8 @@ struct ImageProbe {
     floor: Option<Version>,
     /// [`EXTENSIONS_LABEL`], split. `None` means the image doesn't say.
     extensions: Option<Vec<String>>,
+    /// [`COMPONENTS_LABEL`], split. `None` means the image doesn't say.
+    components: Option<Vec<String>>,
 }
 
 /// The image id (`sha256:…`) the site's `app` container was created from, running
@@ -6010,6 +6132,7 @@ fn probe_of(image: &crate::image_origin::Inspected) -> ImageProbe {
         version: non_empty(label(VERSION_LABEL)),
         floor: Version::parse(label(FLOOR_LABEL)),
         extensions: parse_extension_list(label(EXTENSIONS_LABEL)),
+        components: parse_extension_list(label(COMPONENTS_LABEL)),
     }
 }
 
@@ -6068,7 +6191,8 @@ fn remote_probe_with(
              {{{{range $img := .Image}}}}{{{{if $img.Config.Labels}}}}\
              {{{{index $img.Config.Labels \"{VERSION_LABEL}\"}}}};\
              {{{{index $img.Config.Labels \"{FLOOR_LABEL}\"}}}};\
-             {{{{index $img.Config.Labels \"{EXTENSIONS_LABEL}\"}}}}\
+             {{{{index $img.Config.Labels \"{EXTENSIONS_LABEL}\"}}}};\
+             {{{{index $img.Config.Labels \"{COMPONENTS_LABEL}\"}}}}\
              {{{{end}}}}|{{{{end}}}}"
         ),
     ]);
@@ -6078,32 +6202,34 @@ fn remote_probe_with(
     )?))
 }
 
-/// Split `digest|version;floor;extensions|version;floor;extensions|` — one triple
+/// Split `digest|version;floor;extensions;components|…` — one quad
 /// per platform in a multi-arch tag. The triples are identical across arches
 /// (verified: two differently-stamped builds share byte-identical layers), so the
 /// first populated one answers for the tag; ranging rather than naming a platform
 /// keeps this working on a host whose arch we didn't guess. `;` is the separator
-/// because none of the three values can contain one — the extension list is comma
+/// because none of the four values can contain one — the extension list is comma
 /// separated.
 fn parse_remote_probe(out: &str) -> ImageProbe {
     let mut parts = out.split('|');
     let digest = parts.next().unwrap_or_default();
-    let (version, floor, extensions) = parts
+    let (version, floor, extensions, components) = parts
         .map(|triple| {
-            let mut fields = triple.splitn(3, ';');
+            let mut fields = triple.splitn(4, ';');
             (
                 non_empty(fields.next().unwrap_or_default().trim()),
                 Version::parse(fields.next().unwrap_or_default().trim()),
                 fields.next().and_then(parse_extension_list),
+                fields.next().and_then(parse_extension_list),
             )
         })
-        .find(|(v, f, e)| v.is_some() || f.is_some() || e.is_some())
-        .unwrap_or((None, None, None));
+        .find(|(v, f, e, c)| v.is_some() || f.is_some() || e.is_some() || c.is_some())
+        .unwrap_or((None, None, None, None));
     ImageProbe {
         digest: non_empty(digest.trim()),
         version,
         floor,
         extensions,
+        components,
     }
 }
 
@@ -7041,6 +7167,7 @@ mod tests {
         lifecycle_plan, Plan, PlanStep, Reporter, ScaledReporter, Stage, BOOT_FROM, PULL_FROM,
         UP_FROM,
     };
+    use super::{new_pairs, pair_warning_lines, parse_site_components, Pair, SiteComponent};
     use super::{
         pull_then_move_db, refuse_locked, registry_refused, route_target, settings_changed,
         start_for_backup_needed, switch_channel, update_need, UpdateCheck,
@@ -7280,6 +7407,139 @@ mod tests {
             .filter(|e| current.contains(e) && !target.contains(e))
             .map(|e| e.to_string())
             .collect()
+    }
+
+    fn sc(provider: &str, name: &str) -> SiteComponent {
+        SiteComponent {
+            provider: provider.into(),
+            name: name.into(),
+        }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn new_pairs_finds_a_pack_name_the_target_now_ships() {
+        let site = [sc("atelier", "hero"), sc("acme", "testimonials")];
+        let got = new_pairs(&names(&["hero", "testimonials"]), &site);
+        assert_eq!(
+            got,
+            vec![Pair {
+                name: "testimonials".into(),
+                packs: vec!["acme".into()]
+            }]
+        );
+    }
+
+    #[test]
+    fn new_pairs_does_not_repeat_a_pair_the_site_already_has() {
+        let site = [sc("atelier", "testimonials"), sc("acme", "testimonials")];
+        assert!(new_pairs(&names(&["testimonials"]), &site).is_empty());
+    }
+
+    #[test]
+    fn new_pairs_is_empty_without_packs_or_clashes() {
+        let builtin_only = [sc("atelier", "hero")];
+        assert!(new_pairs(&names(&["hero", "banner"]), &builtin_only).is_empty());
+        let no_clash = [sc("atelier", "hero"), sc("acme", "gallery")];
+        assert!(new_pairs(&names(&["hero", "banner"]), &no_clash).is_empty());
+    }
+
+    #[test]
+    fn new_pairs_are_sorted_and_deduped() {
+        let site = [
+            sc("zed", "hero"),
+            sc("acme", "banner"),
+            sc("acme", "hero"),
+            sc("acme", "hero"),
+        ];
+        let got = new_pairs(&names(&["hero", "banner", "hero"]), &site);
+        let found: Vec<(&str, Vec<&str>)> = got
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.packs.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![("banner", vec!["acme"]), ("hero", vec!["acme", "zed"])]
+        );
+    }
+
+    #[test]
+    fn components_label_parsing_handles_empty_blank_and_normal() {
+        assert_eq!(parse_extension_list(""), None);
+        assert_eq!(parse_extension_list("  \n"), None);
+        assert_eq!(
+            parse_extension_list(" hero, banner ,hero"),
+            Some(names(&["banner", "hero"]))
+        );
+        let p = parse_remote_probe("sha256:x|1.2.3;;mod_a;accordion,hero|");
+        assert_eq!(p.components, Some(names(&["accordion", "hero"])));
+        assert_eq!(
+            parse_remote_probe("sha256:x|1.2.3;;mod_a|").components,
+            None
+        );
+    }
+
+    #[test]
+    fn drush_components_json_parses_or_is_unknown() {
+        let ok = r#"{"components":[{"id":"atelier:hero","provider":"atelier","name":"hero"},{"id":"acme:testimonials","provider":"acme","name":"testimonials"}]}"#;
+        assert_eq!(
+            parse_site_components(ok),
+            Some(vec![sc("atelier", "hero"), sc("acme", "testimonials")])
+        );
+        assert_eq!(
+            parse_site_components(&format!("notice\n{ok}\n")),
+            parse_site_components(ok)
+        );
+        assert_eq!(parse_site_components("garbage"), None);
+        assert_eq!(
+            parse_site_components("Command atelier:components not found."),
+            None
+        );
+        assert_eq!(parse_site_components(""), None);
+    }
+
+    #[test]
+    fn the_pair_warning_is_one_header_and_one_line_per_pair() {
+        // m4-e2 evidence: target label has testimonials, site has acme:testimonials.
+        let site = parse_site_components(
+            r#"{"components":[{"id":"atelier:hero","provider":"atelier","name":"hero"},{"id":"acme:testimonials","provider":"acme","name":"testimonials"}]}"#,
+        )
+        .unwrap();
+        let target = parse_extension_list("hero,testimonials").unwrap();
+        let lines = pair_warning_lines(&new_pairs(&target, &site));
+        println!("{}", lines.join("\n"));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[1],
+            "New in this update: Atelier's built-in \"testimonials\" has the same name as your pack's (acme). Your pages keep the pack's; choose per pair in Site → Components → Same-name components."
+        );
+        assert!(pair_warning_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_pair_warning_only_logs_and_never_changes_the_outcome() {
+        #[derive(Default)]
+        struct Capture(Vec<String>);
+        impl Reporter for Capture {
+            fn log(&mut self, line: &str) {
+                self.0.push(line.to_string());
+            }
+        }
+        let mut r = Capture::default();
+        let site = [sc("acme", "testimonials")];
+        for line in pair_warning_lines(&new_pairs(&names(&["testimonials"]), &site)) {
+            r.log(&line);
+        }
+        assert_eq!(r.0.len(), 2);
+        assert!(r.0[1].contains("testimonials"));
     }
 
     #[test]
@@ -8188,6 +8448,7 @@ mod tests {
                 version: Some("v0.4.0".into()),
                 floor: Version::parse("0.3.0"),
                 extensions: None,
+                components: None,
             },
             None,
         );
