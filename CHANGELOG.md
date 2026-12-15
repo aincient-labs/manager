@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Before an update, the Manager (the `atelier` CLI and the desktop app) tells you when the new Atelier brings a built-in
+  component with the same name as one of your pack's (say, both have `slides`). Your pages keep the
+  pack's, the update still goes ahead, and you choose per pair in **Site → Components → Same-name
+  components**. Needs Atelier 0.42.0 or later as the update.
 - A `LICENSE` file: the CLI and the desktop app are GPL-2.0-or-later, as `Cargo.toml` has always said
   (the repository had no licence text until now).
 
