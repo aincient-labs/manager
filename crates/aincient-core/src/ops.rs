@@ -7433,6 +7433,46 @@ mod tests {
         );
     }
 
+    /// m4-e2 against the real registry: the released 0.42.0 image's
+    /// `dev.atelier.components` label, read through the same probe `pull` uses,
+    /// makes a pair for a site from before Slides (0.41.0) whose pack has its
+    /// own `slides`. Needs the network: `cargo test -p aincient-core
+    /// real_image_label -- --ignored`.
+    #[test]
+    #[ignore = "network: reads ghcr.io/aincient-labs/atelier-cms:v0.42.0"]
+    fn real_image_label_warns_a_pre_slides_site_with_a_pack_slides() {
+        let probe = crate::ops::remote_probe("ghcr.io/aincient-labs/atelier-cms:v0.42.0")
+            .expect("the registry answers");
+        let target = probe.components.expect("0.42.0 carries the label");
+        assert!(target.len() >= 30, "{target:?}");
+        assert!(target.iter().any(|n| n == "slides"), "{target:?}");
+
+        // A site on 0.40.0: every built-in except slides, plus acme's slides.
+        let mut site: Vec<SiteComponent> = target
+            .iter()
+            .filter(|n| *n != "slides")
+            .map(|n| sc("atelier", n))
+            .collect();
+        site.push(sc("acme", "slides"));
+        let pairs = new_pairs(&target, &site);
+        assert_eq!(
+            pairs,
+            vec![Pair {
+                name: "slides".into(),
+                packs: vec!["acme".into()]
+            }]
+        );
+        let lines = pair_warning_lines(&pairs);
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        assert!(lines.iter().any(|l| l.contains("\"slides\"")), "{lines:?}");
+
+        // The same site after the update already has the pair: no repeat.
+        site.push(sc("atelier", "slides"));
+        assert!(new_pairs(&target, &site).is_empty());
+    }
+
     #[test]
     fn new_pairs_does_not_repeat_a_pair_the_site_already_has() {
         let site = [sc("atelier", "testimonials"), sc("acme", "testimonials")];
