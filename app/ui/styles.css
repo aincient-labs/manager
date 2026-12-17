@@ -43,7 +43,19 @@
   --glyph-tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.8 8.4 6.6 11.2 12.2 5' fill='none' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='square'/%3E%3C/svg%3E");
   --font: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  /* Motion (Atelier 0579, docs/brand.md §4): the same names and numbers as the
+     console's --ain-motion-* tokens (aincient_core/tokens/base.json). */
+  --motion-xs: 100ms; /* press, hover, a tint changing */
+  --motion-s: 160ms; /* small fades */
+  --motion-m: 240ms; /* arrivals: a dialog, a menu */
+  --motion-l: 360ms;
+  --motion-xl: 500ms;
+  --motion-travel: 1; /* multiplies every distance; 0 under reduced motion */
+  --ease: cubic-bezier(0.16, 1, 0.3, 1); /* = --motion-ease-out */
+  --ease-in: cubic-bezier(0.5, 0, 0.75, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --loop-breathe: 1.6s;
+  --loop-sweep: 1.4s;
   --col: 640px; /* the content column */
   color-scheme: light;
 }
@@ -318,7 +330,7 @@ a:hover,
   color: var(--text-dim);
   text-align: left;
   cursor: pointer;
-  transition: color 0.2s var(--ease);
+  transition: color var(--motion-xs) var(--ease);
 }
 .nav-item .ic {
   display: none;
@@ -392,7 +404,7 @@ a:hover,
   margin-top: 6px;
   color: var(--text-dim);
   transform: rotate(90deg);
-  transition: transform 0.2s var(--ease);
+  transition: transform calc(var(--motion-s) * var(--motion-travel)) var(--ease);
 }
 .site-current[aria-expanded="true"] .chev-down {
   transform: rotate(-90deg);
@@ -406,6 +418,11 @@ a:hover,
   background: var(--surface);
   border-top: 1px solid var(--border-strong);
   box-shadow: var(--shadow-float);
+}
+/* Grows from the site switcher above it (0579, Law 10). */
+.site-menu:not(.hidden) {
+  transform-origin: top left;
+  animation: door-grow var(--motion-m) var(--ease) both;
 }
 .site-menu-head {
   padding: 10px 14px 6px;
@@ -767,10 +784,15 @@ main {
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: box-shadow 0.2s var(--ease), background 0.2s var(--ease), color 0.2s var(--ease);
+  transition: box-shadow var(--motion-xs) var(--ease), background var(--motion-xs) var(--ease), color var(--motion-xs) var(--ease);
 }
 .btn:not(:disabled):hover {
   box-shadow: inset 0 0 0 1px var(--text);
+}
+/* Press (0579): colour only, within xs. */
+.btn:not(:disabled):active {
+  box-shadow: inset 0 0 0 1px var(--text);
+  background: var(--border);
 }
 .btn.primary {
   background: var(--accent);
@@ -778,7 +800,8 @@ main {
   box-shadow: none;
   font-weight: 600;
 }
-.btn.primary:not(:disabled):hover {
+.btn.primary:not(:disabled):hover,
+.btn.primary:not(:disabled):active {
   background: var(--accent-deep);
   box-shadow: none;
 }
@@ -786,7 +809,11 @@ main {
   color: var(--danger);
   box-shadow: inset 0 0 0 1px var(--danger);
 }
-.btn.danger:not(:disabled):hover {
+.btn.danger:not(:disabled):active {
+  background: transparent;
+}
+.btn.danger:not(:disabled):hover,
+.btn.danger:not(:disabled):active {
   box-shadow: inset 0 0 0 2px var(--danger);
 }
 .btn.small {
@@ -819,7 +846,11 @@ main {
 .btn.ghost .ic {
   display: none;
 }
-.btn.ghost:not(:disabled):hover {
+.btn.ghost:not(:disabled):active {
+  background: transparent;
+}
+.btn.ghost:not(:disabled):hover,
+.btn.ghost:not(:disabled):active {
   box-shadow: none;
   color: var(--text);
   text-decoration-color: currentColor;
@@ -867,7 +898,7 @@ textarea,
   font-family: var(--font);
   font-size: 14px;
   box-shadow: none;
-  transition: border-color 0.2s var(--ease), box-shadow 0.2s var(--ease);
+  transition: border-color var(--motion-xs) var(--ease), box-shadow var(--motion-xs) var(--ease);
 }
 textarea {
   height: auto;
@@ -937,7 +968,7 @@ select {
   border-radius: 0;
   background: var(--surface) center / 16px 16px no-repeat;
   cursor: pointer;
-  transition: background-color 0.15s var(--ease), border-color 0.15s var(--ease);
+  transition: background-color var(--motion-xs) var(--ease), border-color var(--motion-xs) var(--ease);
 }
 .check:hover input {
   border-color: var(--text);
@@ -994,7 +1025,7 @@ select {
 .advanced > summary .chev {
   width: 12px;
   height: 12px;
-  transition: transform 0.2s var(--ease);
+  transition: transform calc(var(--motion-s) * var(--motion-travel)) var(--ease);
 }
 .advanced[open] > summary .chev {
   transform: rotate(90deg);
@@ -1282,6 +1313,25 @@ select {
   gap: 16px;
   background: var(--scrim);
 }
+/* Doors open at m ease-out (0579, Law 10): the scrim fades, the card grows. */
+.overlay:not(.hidden) {
+  animation: door-fade var(--motion-m) var(--ease) both;
+}
+.overlay:not(.hidden) > .modal,
+.overlay:not(.hidden) > .progress-panel {
+  animation: door-grow var(--motion-m) var(--ease) both;
+}
+@keyframes door-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes door-grow {
+  from {
+    opacity: 0;
+    transform: scale(calc(1 - 0.04 * var(--motion-travel)));
+  }
+}
 .modal,
 .progress-panel {
   width: min(420px, 88vw);
@@ -1435,7 +1485,7 @@ select {
 .pm-cell {
   aspect-ratio: 1;
   background: var(--surface-2);
-  transition: background-color 0.18s ease-out;
+  transition: background-color var(--motion-s) var(--ease);
 }
 .pm-cell.on {
   background: var(--accent);
@@ -1443,7 +1493,7 @@ select {
 /* The block being worked on breathes, it doesn't blink. */
 .pm-cell.head {
   background: var(--accent);
-  animation: pm-breathe 1.6s ease-in-out infinite;
+  animation: pm-breathe var(--loop-breathe) var(--ease-in-out) infinite;
 }
 .pm-cell.done {
   background: var(--jade);
@@ -1506,14 +1556,7 @@ select {
   display: grid;
   gap: 8px;
 }
-@media (prefers-reduced-motion: reduce) {
-  .pm-cell.head {
-    animation: none;
-  }
-  .pm-cell {
-    transition: none;
-  }
-}
+
 
 /* Loading — the same line, sweeping. */
 .spinner {
@@ -1529,7 +1572,7 @@ select {
   inset: 0;
   width: 40%;
   background: var(--accent);
-  animation: sweep 1.4s ease-in-out infinite;
+  animation: sweep var(--loop-sweep) var(--ease-in-out) infinite;
 }
 @keyframes sweep {
   from {
@@ -1596,13 +1639,17 @@ select {
   }
 }
 
+/* Reduced motion (0579, brand.md §4): travel stops and short fades stay;
+   loops stop. The progress matrix keeps its block fills (state, not motion). */
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    transition: none !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
+  :root {
+    --motion-l: var(--motion-s);
+    --motion-xl: var(--motion-s);
+    --motion-travel: 0;
+  }
+  .pm-cell.head,
+  .spinner::after {
+    animation: none;
   }
 }
 

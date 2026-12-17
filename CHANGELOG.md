@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The desktop app's dialogs and the site switcher fade and grow in instead of appearing at once, and
+  buttons show a press the moment you click them. With "reduce motion" switched on in your system,
+  nothing grows or slides but short fades and the progress blocks' colours stay (before, every
+  animation and transition was cut). Same motion values as Atelier's console (Atelier DECISIONS 0579).
+
 ## [0.19.0] - 2026-12-15
 
 ### Added
