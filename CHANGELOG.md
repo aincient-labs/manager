@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The desktop app's **System** tab button is now **Check now**, the same words as the update line on
+  **Home** (it said **Check for updates**).
+
 ## [0.19.0] - 2026-12-15
 
 ### Added
