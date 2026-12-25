@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `atelier pack new <name> --studio`: the studio's types know what Atelier 0.45.0 adds, unsaved changes
+  (`ctx.setDirty()`), loading (`ctx.ready()`) and the phase (`ctx.phase`, `ctx.onPhase()`), and the pack's
+  README explains them.
+
 ### Fixed
 
 - An update that Atelier stops because the disk is too full for its backup, or because the backup cannot be

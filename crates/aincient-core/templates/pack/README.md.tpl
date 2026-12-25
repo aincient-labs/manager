@@ -49,10 +49,23 @@ Atelier 0.16 or later.
   `export const apiVersion = 1` and `export function mount(el, ctx)`. Render
   into `el` with anything you like; React never crosses the boundary.
 - `studio/atelier-studio.d.ts` is the **whole contract** (`ctx.api.fetch`,
-  `ctx.chat.send`, `ctx.nav`, `ctx.close`, `ctx.signal`). Anything not in it
+  `ctx.chat.send`, `ctx.nav`, `ctx.setDirty`, `ctx.phase`, `ctx.close`,
+  `ctx.signal`). Anything not in it
   is internal. A studio built against another `apiVersion` shows a named
   placeholder instead of mounting — it never breaks the console.
 - Style it with system tokens only (`--ain-color-surface`, `--ain-color-text`, …).
+
+From Atelier 0.45 on:
+
+- Call `ctx.setDirty(true)` while something would be lost, and `false` once it is
+  saved. The console then asks before the studio is left or the tab is closed.
+- Fetching first? Return `loading: true` from `mount()` and call `ctx.ready()`
+  when your content is there.
+- `ctx.phase` and `ctx.onPhase(fn)` say where the studio is: `loading`, `ready` or
+  `leaving`. Your element has it as `data-phase`, so CSS alone can fade it in.
+
+Older versions of Atelier do not have these. A pack that also runs there checks
+first: `ctx.setDirty?.(true)`.
 
 A pack studio is an island: no shared page draft, no editor lock, no preview
 pane, no chat cards. It composes the agent capabilities Atelier ships — a pack
