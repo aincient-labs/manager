@@ -190,6 +190,19 @@ pub(crate) fn after_last_success(log: &str) -> &str {
     &log[from..]
 }
 
+/// `log` from the line after the last failure but one: what the last try said.
+pub(crate) fn last_try(log: &str) -> &str {
+    let mut starts = [0, 0];
+    let mut at = 0;
+    for line in log.split_inclusive('\n') {
+        at += line.len();
+        if line.contains("[converge] FATAL:") {
+            starts = [starts[1], at];
+        }
+    }
+    &log[starts[0]..]
+}
+
 /// The reason the last converge in `log` gave for giving up. A container that
 /// started again tried again, so only the last one says how the data is.
 pub(crate) fn last_fatal(log: &str) -> Option<&str> {
@@ -203,7 +216,7 @@ pub(crate) fn last_fatal(log: &str) -> Option<&str> {
 /// `converge FAILED` line, after the last converge that succeeded
 /// ([`after_last_success`]). `None` when neither is there.
 pub(crate) fn boot_failure(log: &str) -> Option<String> {
-    let log = after_last_success(log);
+    let log = last_try(after_last_success(log));
     let why = match last_fatal(log) {
         Some(why) => why,
         None if log.lines().any(|l| l.contains("converge FAILED")) => "",
@@ -1515,6 +1528,26 @@ mod tests {
         [converge] waiting for database… (58s)\n\
         [converge] FATAL: database not reachable after 60s\n\
         [entrypoint] converge FAILED — starting server on the rolled-back state for inspection\n";
+
+    /// Every start tries again: only the last try says how the site is.
+    #[test]
+    fn the_last_try_gives_the_reason() {
+        let first = "[converge] site did not answer: / answered 500 (expected 200)\n\
+                     [converge] FATAL: rolled back to pre-upgrade snapshot\n";
+        let said = boot_failure(&format!(
+            "{first}[converge] FATAL: database not reachable after 60s\n"
+        ))
+        .unwrap();
+        assert!(said.contains("can't reach its database"), "{said}");
+        let half = format!("{first}[converge] FATAL: rolled back to pre-upgrade snapshot\n");
+        assert!(!boot_failure(&half).unwrap().contains("Why:"));
+        let one = "a\n[converge] FATAL: x\n";
+        assert_eq!(
+            last_try(&format!("{one}b\n[converge] FATAL: y\nc\n")),
+            "b\n[converge] FATAL: y\nc\n"
+        );
+        assert_eq!(last_try(one), one);
+    }
 
     #[test]
     fn a_failed_converge_reads_in_plain_words() {

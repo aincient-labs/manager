@@ -5803,7 +5803,7 @@ fn converge_failed_for_version(log: &str) -> bool {
 /// when it ran ([`crate::last_ready::health_reason`]), the converge's own
 /// reason otherwise.
 fn converge_reason(log: &str) -> String {
-    let log = boot::after_last_success(log);
+    let log = boot::last_try(boot::after_last_success(log));
     if let Some(why) = crate::last_ready::health_reason(log) {
         return why;
     }
