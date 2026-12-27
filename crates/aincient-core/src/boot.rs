@@ -190,16 +190,21 @@ pub(crate) fn after_last_success(log: &str) -> &str {
     &log[from..]
 }
 
+/// The reason the last converge in `log` gave for giving up. A container that
+/// started again tried again, so only the last one says how the data is.
+pub(crate) fn last_fatal(log: &str) -> Option<&str> {
+    log.lines()
+        .rev()
+        .find_map(|l| l.split_once("[converge] FATAL:").map(|(_, w)| w.trim()))
+}
+
 /// The reason a converge gave, in plain words, when the app's log says it
 /// failed: `[converge] FATAL: …` (`converge.sh`'s `die`) or the entrypoint's
 /// `converge FAILED` line, after the last converge that succeeded
 /// ([`after_last_success`]). `None` when neither is there.
 pub(crate) fn boot_failure(log: &str) -> Option<String> {
     let log = after_last_success(log);
-    let fatal = log
-        .lines()
-        .find_map(|l| l.split_once("[converge] FATAL:").map(|(_, why)| why.trim()));
-    let why = match fatal {
+    let why = match last_fatal(log) {
         Some(why) => why,
         None if log.lines().any(|l| l.contains("converge FAILED")) => "",
         None => return None,

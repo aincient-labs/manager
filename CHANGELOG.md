@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The logs of a site's containers are limited to 50 MB each; Docker kept them for ever. A site you already have
+- The logs of a site's database, app and web containers are limited to 50 MB each; Docker kept them for ever. A site you already have
   gets the limit with its next start or update, unless you changed its `compose.yaml` yourself.
 
 - The desktop app's **System** tab button is now **Check now**, the same words as the update line on

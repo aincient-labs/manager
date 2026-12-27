@@ -5796,14 +5796,7 @@ const DATA_PUT_BACK: [&str; 10] = [
 /// again tried again, so the last reason counts.
 fn converge_failed_for_version(log: &str) -> bool {
     let log = boot::after_last_success(log);
-    last_fatal(log).is_some_and(|why| DATA_PUT_BACK.iter().any(|m| why.contains(m)))
-}
-
-/// The reason the last converge in `log` gave for giving up.
-fn last_fatal(log: &str) -> Option<&str> {
-    log.lines()
-        .rev()
-        .find_map(|l| l.split_once("[converge] FATAL:").map(|(_, w)| w.trim()))
+    boot::last_fatal(log).is_some_and(|why| DATA_PUT_BACK.iter().any(|m| why.contains(m)))
 }
 
 /// Why the converge failed, in words for "Why: …": the health check's verdict
@@ -5814,7 +5807,7 @@ fn converge_reason(log: &str) -> String {
     if let Some(why) = crate::last_ready::health_reason(log) {
         return why;
     }
-    match last_fatal(log) {
+    match boot::last_fatal(log) {
         Some(why) if why.contains("installed modules absent from this image") => format!(
             "the new version is missing parts your site uses ({})",
             why.split_once('(')
