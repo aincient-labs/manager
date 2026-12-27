@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-27
+
 ### Fixed
 
 - 0.20.0 had no downloads: its build stopped halfway. This version contains everything listed under 0.20.0.
@@ -1044,7 +1046,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Distributed via `cargo-dist` → GitHub Releases and the
   `aincient-labs/homebrew-tap` (`brew install aincient-labs/tap/atelier`).
 
-[Unreleased]: https://github.com/aincient-labs/manager/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/aincient-labs/manager/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/aincient-labs/manager/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/aincient-labs/manager/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/aincient-labs/manager/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/aincient-labs/manager/compare/v0.17.0...v0.18.0
