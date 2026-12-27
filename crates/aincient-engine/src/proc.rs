@@ -64,7 +64,7 @@ pub fn run_bounded(
         if t0.elapsed() >= deadline {
             break Err(format!("gave up after {}s", deadline.as_secs_f32()));
         }
-        if polls % CUT_EVERY == 0 && cut() {
+        if polls.is_multiple_of(CUT_EVERY) && cut() {
             break Err("cut short by a lockdown".to_string());
         }
         thread::sleep(POLL);

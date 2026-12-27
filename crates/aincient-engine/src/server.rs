@@ -1180,7 +1180,7 @@ impl Engine {
     /// [`ENFORCE_EVERY`] ticks the lockdown check and the pairings list (idle
     /// expiry changes it).
     pub fn tick(self: &Arc<Self>, n: u32) {
-        if n % ENFORCE_EVERY == 0 {
+        if n.is_multiple_of(ENFORCE_EVERY) {
             self.enforce_lockdown();
             self.reconcile_resting();
             self.idle_check(now());
