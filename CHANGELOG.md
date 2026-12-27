@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An update that Atelier stops because the disk is too full for its backup, or because the backup cannot be
+  written, now goes back to the version before by itself. Until now visitors kept seeing the maintenance page.
+  The message says that the disk is too full.
+- After an update that was tried more than once, the last try decides whether going back is safe.
+
 ### Changed
+
+- The logs of a site's containers are limited to 50 MB each; Docker kept them for ever. A site you already have
+  gets the limit with its next start or update, unless you changed its `compose.yaml` yourself.
 
 - The desktop app's **System** tab button is now **Check now**, the same words as the update line on
   **Home** (it said **Check for updates**).

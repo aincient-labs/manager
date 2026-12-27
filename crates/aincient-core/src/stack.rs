@@ -284,6 +284,12 @@ pub mod scenario_seams {
 /// anonymous visitors without touching PHP and proxies everything else to `app`
 /// (cms DECISIONS 0416, Phase 3). Its rule lives in [`EDGE_CONF_TEMPLATE`].
 pub const COMPOSE_TEMPLATE: &str = r#"name: atelier
+# Docker keeps container logs for ever unless told otherwise.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
 services:
   db:
     image: pgvector/pgvector:pg16-trixie
@@ -297,6 +303,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U aincient -d aincient"]
       interval: 10s
       retries: 10
+    logging: *logging
     restart: unless-stopped
   app:
     image: ${AINCIENT_IMAGE:-ghcr.io/aincient-labs/atelier-cms:latest}
@@ -312,6 +319,7 @@ services:
     volumes:
       - files:/opt/drupal/web/sites/default/files
       - private:/opt/drupal/private
+    logging: *logging
     restart: unless-stopped
   edge:
     image: nginx:1.30-alpine-slim
@@ -322,6 +330,7 @@ services:
     volumes:
       - ./edge.conf:/etc/nginx/conf.d/default.conf:ro
       - private:/srv/private:ro
+    logging: *logging
     restart: unless-stopped
 volumes:
   db-data:
@@ -522,8 +531,10 @@ fn is_shipped_edge_conf(s: &str) -> bool {
 /// `templates/compose-<first version>.yaml`. Templates before 0.14.1 differ from
 /// it only in their `db` / `edge` image lines, which the refresh carries over
 /// (those move on their own migrations), so they need no entry.
-pub const SUPERSEDED_COMPOSE_TEMPLATES: &[&str] =
-    &[include_str!("../templates/compose-0.14.1.yaml")];
+pub const SUPERSEDED_COMPOSE_TEMPLATES: &[&str] = &[
+    include_str!("../templates/compose-0.14.1.yaml"),
+    include_str!("../templates/compose-0.17.0.yaml"),
+];
 
 /// True for the current compose template or a superseded shipped one, exactly
 /// as shipped (the same rule as [`is_shipped_edge_conf`]).
@@ -2304,6 +2315,18 @@ mod tests {
             std::fs::read_to_string(stack.compose_path()).unwrap(),
             COMPOSE_TEMPLATE
         );
+    }
+
+    #[test]
+    fn container_logs_are_limited_also_for_a_site_from_before() {
+        assert_eq!(
+            COMPOSE_TEMPLATE.matches("    logging: *logging\n").count(),
+            3
+        );
+        for old in SUPERSEDED_COMPOSE_TEMPLATES {
+            assert!(!old.contains("logging"));
+            assert_eq!(refreshed_compose(old).as_deref(), Some(COMPOSE_TEMPLATE));
+        }
     }
 
     #[test]

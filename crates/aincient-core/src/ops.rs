@@ -5777,21 +5777,33 @@ fn way_back_after_hops(stack: &Stack, before: WayBack) -> WayBack {
 /// no "rolled back" line, a database it couldn't reach, a reason this Manager
 /// doesn't know) leaves the site as it is: running older code on a database
 /// a newer one may have half changed could do harm no message undoes.
-const DATA_PUT_BACK: [&str; 5] = [
+const DATA_PUT_BACK: [&str; 10] = [
     "rolled back to pre-upgrade snapshot",
     "installed modules absent from this image",
     "with an image that requires",
     "refusing to touch a populated database that cannot bootstrap",
     "could not invalidate the extension-path caches",
+    // No backup, so nothing was begun (Atelier 0.45.0).
+    "no room for the backup before the update",
+    "the database has a schema that cannot be left out of the backup",
+    "the backup before the update could not be written",
+    "the note about this update could not be written",
+    "the database could not be marked as being updated",
 ];
 
 /// Whether the app's log shows a converge that failed and left the data as
-/// the previous version had it ([`DATA_PUT_BACK`]).
+/// the previous version had it ([`DATA_PUT_BACK`]). A container that started
+/// again tried again, so the last reason counts.
 fn converge_failed_for_version(log: &str) -> bool {
     let log = boot::after_last_success(log);
+    last_fatal(log).is_some_and(|why| DATA_PUT_BACK.iter().any(|m| why.contains(m)))
+}
+
+/// The reason the last converge in `log` gave for giving up.
+fn last_fatal(log: &str) -> Option<&str> {
     log.lines()
+        .rev()
         .find_map(|l| l.split_once("[converge] FATAL:").map(|(_, w)| w.trim()))
-        .is_some_and(|why| DATA_PUT_BACK.iter().any(|m| why.contains(m)))
 }
 
 /// Why the converge failed, in words for "Why: …": the health check's verdict
@@ -5802,10 +5814,7 @@ fn converge_reason(log: &str) -> String {
     if let Some(why) = crate::last_ready::health_reason(log) {
         return why;
     }
-    let fatal = log
-        .lines()
-        .find_map(|l| l.split_once("[converge] FATAL:").map(|(_, w)| w.trim()));
-    match fatal {
+    match last_fatal(log) {
         Some(why) if why.contains("installed modules absent from this image") => format!(
             "the new version is missing parts your site uses ({})",
             why.split_once('(')
@@ -5813,6 +5822,9 @@ fn converge_reason(log: &str) -> String {
         ),
         Some(why) if why.contains("with an image that requires") => {
             "your site is too old for the new version to update it directly".to_string()
+        }
+        Some(why) if why.contains("no room for the backup") => {
+            "the disk is too full for the backup before the update".to_string()
         }
         Some(why) if why.contains("rolled back") => {
             "one of the new version's update steps failed (the saved logs say which)".to_string()
@@ -9107,6 +9119,42 @@ mod rollback_tests {
         assert!(!converge_failed_for_version(&format!(
             "{OSS_KERALA}[entrypoint] converge succeeded\n"
         )));
+    }
+
+    /// cms `docker/converge.sh`, every reason with the result `no-snapshot`: it
+    /// stops before the first change, so the version before runs the site as it
+    /// was. Without going back, visitors see the maintenance page for good.
+    #[test]
+    fn an_update_that_had_no_backup_goes_back() {
+        for why in [
+            "no room for the backup before the update; nothing was changed",
+            "the database has a schema that cannot be left out of the backup (only a-z, 0-9 and \
+             _ in its name can), or does not say; nothing was changed",
+            "the backup before the update could not be written; nothing was changed",
+            "the note about this update could not be written; nothing was changed",
+            "the database could not be marked as being updated; nothing was migrated",
+        ] {
+            assert!(
+                converge_failed_for_version(&format!("[converge] FATAL: {why}\n")),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            converge_reason(
+                "[converge] FATAL: no room for the backup before the update; nothing was changed\n"
+            ),
+            "the disk is too full for the backup before the update"
+        );
+    }
+
+    /// A container that started again tried again: what the last try left is
+    /// what the data is.
+    #[test]
+    fn the_last_try_says_what_the_data_is() {
+        let put_back = "[converge] FATAL: rolled back to pre-upgrade snapshot\n";
+        let half = "[converge] FATAL: the backup before the update could not be put back\n";
+        assert!(!converge_failed_for_version(&format!("{put_back}{half}")));
+        assert!(converge_failed_for_version(&format!("{half}{put_back}")));
     }
 
     #[test]
