@@ -41,14 +41,16 @@ engine-client = ["dep:ureq"]
 scenario-seams = []
 
 # Guided per-server SSH keys live in the OS keychain, never on disk (M2, D-05).
-# keyring 3.x: 4.x needs rustc 1.88, above our MSRV. On Linux the pure-Rust zbus
-# Secret Service backend, so the binary (which is also the server-side engine)
-# never links libdbus.
+# On Linux the pure-Rust zbus Secret Service store, so the binary (which is also
+# the server-side engine) never links libdbus. It is keyring's own successor:
+# keyring 3 holds zbus 4 (RUSTSEC-2026-0724, fixed in 6.9, which needs rustc
+# 1.89). It finds what keyring 3 stored.
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust"] }
+keyring-core = "1.1"
+zbus-secret-service-keyring-store = { version = "2.0", features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }

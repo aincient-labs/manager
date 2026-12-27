@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The desktop app's **System** tab button is now **Check now**, the same words as the update line on
   **Home** (it said **Check for updates**).
 
+### Security
+
+- On Linux, the connection to the password store no longer uses a `zbus` version that a message from another
+  program could cut off ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)). Server keys that are already stored stay in use.
+  Building the Manager yourself now needs Rust 1.89.
+
 ## [0.19.0] - 2026-12-15
 
 ### Added

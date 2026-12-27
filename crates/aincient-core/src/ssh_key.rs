@@ -42,11 +42,26 @@ fn no_keychain(host: &str, why: impl std::fmt::Display) -> anyhow::Error {
     )
 }
 
+#[cfg(target_os = "linux")]
+use keyring_core as keyring;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn entry(account: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, account)
+}
+
+/// Looks up by service and account alone, so it also finds what Manager 0.19
+/// and older stored.
+#[cfg(target_os = "linux")]
+fn entry(account: &str) -> keyring::Result<keyring::Entry> {
+    use keyring::api::CredentialStoreApi;
+    zbus_secret_service_keyring_store::Store::new()?.build(KEYCHAIN_SERVICE, account, None)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl SecretStore for Keychain {
     fn get(&self, account: &str) -> Result<Option<String>> {
-        let entry =
-            keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| no_keychain(account, e))?;
+        let entry = entry(account).map_err(|e| no_keychain(account, e))?;
         match entry.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -55,14 +70,13 @@ impl SecretStore for Keychain {
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<()> {
-        keyring::Entry::new(KEYCHAIN_SERVICE, account)
+        entry(account)
             .and_then(|entry| entry.set_password(secret))
             .map_err(|e| no_keychain(account, e))
     }
 
     fn delete(&self, account: &str) -> Result<()> {
-        let entry =
-            keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| no_keychain(account, e))?;
+        let entry = entry(account).map_err(|e| no_keychain(account, e))?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(no_keychain(account, e)),
@@ -358,6 +372,27 @@ pub(crate) mod tests {
         cached.delete("h").unwrap();
         assert_eq!(cached.get("h").unwrap(), None);
         assert_eq!(cached.store.0.get("h").unwrap(), None);
+    }
+
+    /// Needs an unlocked Secret Service on the session bus and one entry for
+    /// `old.example`, "old key", written by keyring 3 (Manager 0.19 and older).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a Secret Service"]
+    fn keys_of_older_managers_are_found_replaced_and_deleted() {
+        let get = |host| Keychain.get(host).unwrap();
+        assert_eq!(get("old.example").as_deref(), Some("old key"));
+        Keychain.set("old.example", "new key").unwrap();
+        assert_eq!(get("old.example").as_deref(), Some("new key"));
+        Keychain.delete("old.example").unwrap();
+        assert_eq!(get("old.example"), None);
+
+        assert_eq!(get("new.example"), None);
+        Keychain.set("new.example", "one").unwrap();
+        assert_eq!(get("new.example").as_deref(), Some("one"));
+        Keychain.delete("new.example").unwrap();
+        Keychain.delete("new.example").unwrap();
+        assert_eq!(get("new.example"), None);
     }
 
     #[test]

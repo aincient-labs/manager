@@ -14,7 +14,7 @@ license = "GPL-2.0-or-later"
 repository = "https://github.com/aincient-labs/manager"
 homepage = "https://github.com/aincient-labs/manager"
 authors = ["AIncient Labs"]
-rust-version = "1.82"
+rust-version = "1.89"
 
 [workspace.dependencies]
 anyhow = "1"
