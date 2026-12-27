@@ -20,11 +20,8 @@ fn start_after_the_shared_tag_moved_keeps_the_sites_image() {
     let mut site = Site::new("shared-tag");
     // One tag, as `atelier-cms:latest` is shared by every site on it.
     let (image, first) = site.build_app("shared", "a");
-    // The last template an older Manager shipped: no restart policy on db.
-    let previous = SUPERSEDED_COMPOSE_TEMPLATES
-        .last()
-        .copied()
-        .expect("a superseded template");
+    // The template of Managers before 0.17.0: no restart policy on db.
+    let previous = SUPERSEDED_COMPOSE_TEMPLATES[0];
     site.scaffold(&image, Template::Shipped(previous));
     site.up_ready();
 

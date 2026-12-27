@@ -25,6 +25,7 @@ mod endpoint_clear;
 mod engine_pin_kept;
 mod erased_db;
 mod killed_unreported;
+mod log_limit;
 mod older_backups;
 mod oom_app;
 mod oom_db;
