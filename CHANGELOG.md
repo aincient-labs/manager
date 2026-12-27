@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 0.20.0 had no downloads: its build stopped halfway. This version contains everything listed under 0.20.0.
+
 ## [0.20.0] - 2026-12-27
 
 ### Added

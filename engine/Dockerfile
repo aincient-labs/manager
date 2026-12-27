@@ -7,7 +7,7 @@
 # atelier-engine:dev, which only a developer build of the Manager pins, by
 # image ID (m7-4). Context: the manager repo root. Base images are pinned by
 # digest (tag kept for the reader).
-FROM rust:1.88-alpine@sha256:9dfaae478ecd298b6b5a039e1f2cc4fc040fc818a2de9aa78fa714dea036574d AS build
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
