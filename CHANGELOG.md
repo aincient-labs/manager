@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 0.20.0 had no downloads: its build stopped halfway. This version contains everything listed under 0.20.0.
+- **Free up space** no longer asks whether Docker is running when another program's container happens to end
+  at the same moment.
 
 ## [0.20.0] - 2026-12-27
 

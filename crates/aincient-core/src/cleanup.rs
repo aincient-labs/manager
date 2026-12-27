@@ -340,25 +340,47 @@ pub fn needed_images(user_home: &Path) -> Result<HashSet<String>> {
 
 /// Image IDs every container on this machine uses, in any state.
 fn images_in_use() -> Option<HashSet<String>> {
-    let mut ps = docker::docker();
-    ps.args(["ps", "-aq", "--no-trunc"]);
-    let ids = docker::try_capture_empty_ok(ps)?;
-    let ids: Vec<&str> = ids
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if ids.is_empty() {
-        return Some(HashSet::new());
-    }
-    let mut inspect = docker::docker();
-    inspect.args(["inspect", "-f", "{{.Image}}"]).args(&ids);
-    Some(
-        docker::try_capture(inspect)?
-            .lines()
-            .map(|l| l.trim().to_string())
-            .collect(),
+    images_of_containers(
+        || {
+            let mut ps = docker::docker();
+            ps.args(["ps", "-aq", "--no-trunc"]);
+            docker::try_capture_empty_ok(ps)
+        },
+        |ids| {
+            let mut inspect = docker::docker();
+            inspect.args(["inspect", "-f", "{{.Image}}"]).args(ids);
+            docker::try_capture(inspect)
+        },
     )
+}
+
+/// How often [`images_of_containers`] asks before it gives up.
+const IN_USE_TRIES: usize = 5;
+
+/// The images of the containers `list` names, as `inspect` answers for them.
+/// Docker fails the whole `inspect` when one container went away after the
+/// list, as any short-lived `docker run --rm` does, so ask again from the
+/// list. Never a partial answer: what is missing from it could be removed.
+fn images_of_containers(
+    mut list: impl FnMut() -> Option<String>,
+    mut inspect: impl FnMut(&[&str]) -> Option<String>,
+) -> Option<HashSet<String>> {
+    for _ in 0..IN_USE_TRIES {
+        // No list is no Docker, which asking again at once doesn't change.
+        let out = list()?;
+        let ids: Vec<&str> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if ids.is_empty() {
+            return Some(HashSet::new());
+        }
+        if let Some(images) = inspect(&ids) {
+            return Some(images.lines().map(|l| l.trim().to_string()).collect());
+        }
+    }
+    None
 }
 
 fn image_size(id: &str) -> u64 {
@@ -609,6 +631,24 @@ mod tests {
 
     fn none() -> HashSet<String> {
         HashSet::new()
+    }
+
+    /// A container that goes away between the list and the question is not
+    /// "Docker isn't running"; Docker that never answers still is.
+    #[test]
+    fn a_container_that_goes_away_is_asked_about_again() {
+        let mut lists = ["a\ngone\n", "a\n"].into_iter();
+        let found = super::images_of_containers(
+            || lists.next().map(str::to_string),
+            |ids| (!ids.contains(&"gone")).then(|| "sha256:1\n".to_string()),
+        );
+        assert_eq!(found, Some(["sha256:1".to_string()].into()));
+
+        assert_eq!(super::images_of_containers(|| None, |_| None), None);
+        let none = super::images_of_containers(|| Some("a".to_string()), |_| None);
+        assert_eq!(none, None, "never a partial or empty answer");
+        let empty = super::images_of_containers(|| Some(String::new()), |_| None);
+        assert_eq!(empty, Some([].into()));
     }
 
     #[test]
