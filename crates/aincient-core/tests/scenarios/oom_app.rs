@@ -12,6 +12,9 @@
 //!   PID 1 lives on, reports a failed converge and serves. The container runs
 //!   with `OOMKilled: true`, and Start said only "couldn't finish starting".
 //!
+//! Docker doesn't always report the kills of 11 (CI, 2026-11-15 and
+//! 2026-12-28: seven kills, no flag, no event); Start then says "likely".
+//!
 //! Both must end Start with [`BootFailed`] saying the site ran out of memory.
 
 use std::time::Instant;
@@ -19,10 +22,30 @@ use std::time::Instant;
 use aincient_core::boot::BootFailed;
 use aincient_core::ops;
 
-use crate::harness::{out_of_memory_said, Feed, Site, Template};
+use crate::harness::{docker, out_of_memory_said, Feed, Site, Template};
 
 /// Enough for the idle app; the allocation passes it within a second.
 const APP_LIMIT: &str = "48m";
+
+/// Whether Docker sent an `oom` event for the app since `since`, or flags its
+/// container now: what the Manager can know.
+fn docker_reported_oom(site: &Site, since: &str) -> bool {
+    let until = docker(&["info", "--format", "{{.SystemTime}}"]);
+    let events = docker(&[
+        "events",
+        "--since",
+        since,
+        "--until",
+        &until,
+        "--filter",
+        &format!("container={}", site.id("app")),
+        "--filter",
+        "event=oom",
+        "--format",
+        "{{.Action}}",
+    ]);
+    !events.is_empty() || site.inspect("app", "{{.State.OOMKilled}}") == "true"
+}
 
 fn start_fails(site: &Site) -> String {
     let mut feed = Feed::default();
@@ -50,11 +73,19 @@ fn app_oom_killed_during_boot_keeps_restarting_and_start_says_out_of_memory() {
     site.flag("scn-boot-oom-", "a");
     ops::stop(&site.stack, &mut Feed::default()).expect("stop");
 
+    let since = docker(&["info", "--format", "{{.SystemTime}}"]);
     let why = start_fails(&site);
-    let said = out_of_memory_said("the app");
+    // Docker on CI sometimes reports none of these kills (scenario 31): then,
+    // and only then, the memory is said as likely.
+    let said = if docker_reported_oom(&site, &since) {
+        out_of_memory_said("the app")
+    } else {
+        eprintln!("Docker reported no out-of-memory kill: the hedged words");
+        "Docker stopped part of your site by force (the app), likely for lack of memory.".into()
+    };
     assert!(why.starts_with(&said), "{why}\n  expected to start: {said}");
     assert!(
-        why.ends_with("or stop other sites, then start your site again."),
+        why.contains("or stop other sites, then start your site again."),
         "{why}"
     );
     // Restarting, not stopped: the shipped restart policy keeps at it.
