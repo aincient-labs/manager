@@ -421,7 +421,7 @@ fn edge_locations() -> String {
          \x20       add_header X-Content-Type-Options nosniff always;\n\
          \x20       add_header Referrer-Policy strict-origin-when-cross-origin always;\n\
          \x20       add_header X-Frame-Options SAMEORIGIN always;\n\
-         \x20       add_header Permissions-Policy \"camera=(), microphone=(), geolocation=(), payment=()\" always;\n\
+         \x20       add_header Permissions-Policy \"camera=(), microphone=(self), geolocation=(), payment=()\" always;\n\
          \x20       add_header Strict-Transport-Security $hsts always;\n\
          \x20       return 503 '{{\"error\":\"engine unavailable\"}}';\n\
          \x20   }}\n",
@@ -500,7 +500,7 @@ const EDGE_RESTING_LOCATION: &str = r#"
         add_header X-Content-Type-Options nosniff always;
         add_header Referrer-Policy strict-origin-when-cross-origin always;
         add_header X-Frame-Options DENY always;
-        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+        add_header Permissions-Policy "camera=(), microphone=(self), geolocation=(), payment=()" always;
         add_header Strict-Transport-Security $hsts always;
         add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" always;
         return 503 $engine_rest_page;
@@ -1336,7 +1336,7 @@ mod tests {
         for header in [
             "add_header X-Content-Type-Options nosniff always;",
             "add_header Referrer-Policy strict-origin-when-cross-origin always;",
-            "add_header Permissions-Policy \"camera=(), microphone=(), geolocation=(), payment=()\" always;",
+            "add_header Permissions-Policy \"camera=(), microphone=(self), geolocation=(), payment=()\" always;",
             "add_header Strict-Transport-Security $hsts always;",
         ] {
             assert_eq!(e.matches(header).count(), 5, "{header}");
