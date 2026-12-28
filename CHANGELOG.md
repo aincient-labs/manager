@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Dictation in the console works: the web server in front of a site forbade the microphone to every page. Only the
+  site's own pages may ask for it now, and the browser still asks you. Your site gets this with its next **Start** or
+  update, unless you changed its `edge.conf` yourself.
+
 ## [0.20.2] - 2026-12-28
 
 ### Fixed
