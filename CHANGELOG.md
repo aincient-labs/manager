@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.3] - 2026-12-28
+
 ### Fixed
 
 - Dictation in the console works: the web server in front of a site forbade the microphone to every page. Only the
@@ -1067,7 +1069,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Distributed via `cargo-dist` → GitHub Releases and the
   `aincient-labs/homebrew-tap` (`brew install aincient-labs/tap/atelier`).
 
-[Unreleased]: https://github.com/aincient-labs/manager/compare/v0.20.2...HEAD
+[Unreleased]: https://github.com/aincient-labs/manager/compare/v0.20.3...HEAD
+[0.20.3]: https://github.com/aincient-labs/manager/compare/v0.20.2...v0.20.3
 [0.20.2]: https://github.com/aincient-labs/manager/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/aincient-labs/manager/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/aincient-labs/manager/compare/v0.19.0...v0.20.0
