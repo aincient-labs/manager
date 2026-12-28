@@ -119,6 +119,8 @@ fn a_stopped_db_the_compose_file_no_longer_names_blocks_nothing() {
             .unwrap()
             .replace("\n  db:\n", "\n  pgmain:\n")
             .replace("\n      db:\n", "\n      pgmain:\n")
+            .replace("- db-data:", "- own-data:")
+            .replace("\nvolumes:\n", "\nvolumes:\n  own-data:\n")
             .replace(
                 "    healthcheck:\n",
                 "    networks:\n      default:\n        aliases: [db]\n    healthcheck:\n",

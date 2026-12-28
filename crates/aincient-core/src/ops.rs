@@ -4608,6 +4608,11 @@ pub struct BackupTooOld {
     pub file: PathBuf,
     /// The site has no database (it was erased), so it can take the detour itself.
     pub erased: bool,
+    /// Refused on a server for a Manager elsewhere (over SSH): the message is
+    /// read on another computer, which may have a site of the same name.
+    pub on_server: bool,
+    /// The restore was told to take another site's backup.
+    pub other_site: bool,
     /// `--site <slug> ` for the commands, or nothing.
     site: String,
 }
@@ -4633,11 +4638,17 @@ impl std::fmt::Display for BackupTooOld {
             self.data, self.floor
         )?;
         if self.erased {
+            let where_to = if self.on_server {
+                "Run this on the server the site is on, NOT on your own computer"
+            } else {
+                "On the command line"
+            };
+            let other = if self.other_site { "--other-site " } else { "" };
             write!(
                 f,
-                "Restore it on the older version first, then update. On the command line:\n\
+                "Restore it on the older version first, then update. {where_to}:\n\
                  \x20 atelier {site}app install --image {image}\n\
-                 \x20 atelier {site}data restore \"{file}\"\n\
+                 \x20 atelier {site}data restore {other}\"{file}\"\n\
                  \x20 atelier {site}app channel stable\n\
                  \x20 atelier {site}app update"
             )
@@ -4655,7 +4666,7 @@ impl std::error::Error for BackupTooOld {}
 
 /// Refuse with [`BackupTooOld`] before a restore touches anything. A backup
 /// or an image that doesn't say its version goes ahead, as before.
-fn refuse_too_old_backup(stack: &Stack, file: &Path) -> Result<()> {
+fn refuse_too_old_backup(stack: &Stack, file: &Path, other_site: bool) -> Result<()> {
     let data = snapshot_manifest(file)
         .and_then(|m| m.version_of_data())
         .and_then(|v| Version::parse(&v));
@@ -4680,6 +4691,9 @@ fn refuse_too_old_backup(stack: &Stack, file: &Path) -> Result<()> {
         restore_on,
         file: file.to_path_buf(),
         erased: stack_database_erased(stack),
+        // sshd sets it for every command it runs.
+        on_server: std::env::var_os("SSH_CONNECTION").is_some(),
+        other_site,
         site: stack
             .slug
             .as_ref()
@@ -4893,7 +4907,7 @@ pub fn restore_with(
     if let Some(note) = identity.message().filter(|_| !opts.identity_shown) {
         r.log(note);
     }
-    refuse_too_old_backup(stack, file)?;
+    refuse_too_old_backup(stack, file, opts.other_site)?;
     let erased = restore_into_erased(stack, r)?;
     // A restore drops the database before loading the backup: without a copy of
     // the site as it is now, a wrong pick or a failed load loses the work since.
@@ -6502,6 +6516,41 @@ mod tests {
                 "atelier-review-tmp-db-1"
             ]
         );
+    }
+
+    #[test]
+    fn a_too_old_backup_says_where_its_commands_belong() {
+        let here = super::BackupTooOld {
+            data: Version(0, 31, 0),
+            floor: Version(0, 43, 0),
+            restore_on: "atelier-cms:v0.43.0".into(),
+            file: "/b/one.tar.gz".into(),
+            erased: true,
+            on_server: false,
+            other_site: false,
+            site: "--site default ".into(),
+        };
+        let said = here.to_string();
+        assert!(said.contains("On the command line:\n"), "{said}");
+        assert!(said.contains("data restore \"/b/one.tar.gz\"\n"), "{said}");
+        let server = super::BackupTooOld {
+            file: "/tmp/atelier-restore.Ab12Cd/one.tar.gz".into(),
+            on_server: true,
+            other_site: true,
+            ..here.clone()
+        };
+        let said = server.to_string();
+        assert!(said.contains("NOT on your own computer:\n"), "{said}");
+        assert!(
+            said.contains("data restore --other-site \"<this backup's file>\""),
+            "{said}"
+        );
+        // A working site gets no command at all.
+        let working = super::BackupTooOld {
+            erased: false,
+            ..here
+        };
+        assert!(!working.to_string().contains("atelier --site"));
     }
 
     #[test]
