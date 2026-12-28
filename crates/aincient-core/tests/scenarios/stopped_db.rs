@@ -8,11 +8,12 @@
 //!
 //! 33b: the same on the compose.yaml shipped before 0.10.0 (no `edge`), which
 //! no refresh knew. Start gives its `db` the restart policy, and nothing else
-//! in the file changes.
+//! in the file changes. 33c: an old `db` container the owner no longer uses.
 
 use std::time::{Duration, Instant};
 
-use aincient_core::gate::WayForward;
+use aincient_core::doctor::{self, Repair};
+use aincient_core::gate::{self, WayForward};
 use aincient_core::ops::{self, UpdateOptions, Updated};
 use aincient_core::stack::DB_IMAGE;
 
@@ -29,19 +30,13 @@ const BEFORE_EDGE: &str = include_str!("../../templates/compose-0.4.0.yaml");
 fn app_up_without_its_database(site: &Site) {
     docker(&["stop", "-t", "5", &site.container("db")]);
     docker(&["restart", "-t", "2", &site.container("app")]);
-    let since = site.started_at("app");
+    // Its web server answers once it gave up on the database: 20 tries, each
+    // as long as this Docker takes to say it knows no `db` (Docker 24: ~5 s).
     let t = Instant::now();
-    loop {
-        let log = docker(&["logs", "--since", &since, &site.container("app")]);
-        // The FATAL lines go to stderr, which `docker` leaves out: the web
-        // server answering is what follows them.
-        let serving = site.app_serves();
-        if serving {
-            break;
-        }
+    while !site.app_serves() {
         assert!(
-            t.elapsed() < Duration::from_secs(90),
-            "the app never gave up on its database: {log}"
+            t.elapsed() < Duration::from_secs(240),
+            "the app never gave up on its database"
         );
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -55,6 +50,7 @@ fn update_with_a_stopped_db_is_refused_until_start_brings_it_back() {
     let mut site = Site::new("stopped-db");
     let (app, old) = site.build_app("app", "a");
     site.scaffold(&app, Template::Current);
+    site.db_image_by_overlay();
     site.local_images();
     site.up_ready();
     site.sql("CREATE TABLE scn_marker (v text); INSERT INTO scn_marker VALUES ('kept')");
@@ -82,12 +78,69 @@ fn update_with_a_stopped_db_is_refused_until_start_brings_it_back() {
     assert_eq!(site.inspect("app", "{{.Image}}"), old, "Start is no update");
     assert_eq!(site.sql("SELECT v FROM scn_marker"), "kept");
 
+    // The checkup's repair does the same.
+    app_up_without_its_database(&site);
+    let booted = site.started_at("app");
+    let report = doctor::fix(&site.stack, &mut Feed::default()).expect("not busy");
+    assert!(
+        report
+            .actions
+            .iter()
+            .any(|a| a.repair == Repair::StartContainers && a.succeeded),
+        "{:?}",
+        report.actions
+    );
+    assert!(site.running("db") && site.app_reaches_db());
+    assert_ne!(site.started_at("app"), booted, "the app booted again");
+
     assert_cleanup_removes_nothing();
     let done = ops::update_with(&site.stack, &UpdateOptions::default(), &mut Feed::default());
     assert!(matches!(done, Ok(Updated::Ready)), "{done:?}");
     assert_eq!(site.inspect("app", "{{.Image}}"), new);
     assert_eq!(ops::list_backups(&site.stack).len(), 1, "backed up first");
     eprintln!("scenario 33 took {:.0?}", t.elapsed());
+}
+
+/// 33c: the owner runs a database of their own (here service `pgmain`, reached
+/// as `db`) and the old `db` container is still there, stopped. That site
+/// works: its update and backup must not be refused over the old container.
+#[test]
+#[ignore = "real Docker: cargo test -p aincient-core --test scenarios -- --ignored --test-threads=1"]
+fn a_stopped_db_the_compose_file_no_longer_names_blocks_nothing() {
+    let mut site = Site::new("own-db");
+    let (app, _) = site.build_app("app", "a");
+    site.scaffold(&app, Template::Current);
+    site.up_ready();
+    let old_db = site.container("db");
+    docker(&["stop", "-t", "5", &old_db]);
+    for file in ["compose.yaml", "scn-owner.yaml"] {
+        let path = site.stack.home.join(file);
+        let own = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\n  db:\n", "\n  pgmain:\n")
+            .replace("\n      db:\n", "\n      pgmain:\n")
+            .replace(
+                "    healthcheck:\n",
+                "    networks:\n      default:\n        aliases: [db]\n    healthcheck:\n",
+            );
+        std::fs::write(&path, own).unwrap();
+    }
+    site.up_ready();
+    let old_db_running = || docker(&["inspect", "-f", "{{.State.Running}}", &old_db]);
+    assert_eq!(
+        old_db_running(),
+        "false",
+        "the old container is still there"
+    );
+
+    let facts = gate::gather(&site.stack, &aincient_core::docker::preflight());
+    assert_eq!(gate::ready_to_update(&facts), vec![], "{facts:?}");
+    ops::backup(&site.stack, None, &mut Feed::default()).expect("a backup");
+    assert_eq!(old_db_running(), "false", "neither touched it");
+    // `compose start` starts every container of the project, the old one too,
+    // as it always has: Start only has to work.
+    let started = ops::start(&site.stack, &mut Feed::default());
+    assert!(matches!(started, Ok(true)), "Start: {started:?}");
 }
 
 #[test]

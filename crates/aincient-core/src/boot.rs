@@ -955,6 +955,19 @@ pub(crate) fn database_stopped(services: &[ServiceRun]) -> bool {
     up("app") == Some(true) && up("db") == Some(false)
 }
 
+/// [`database_stopped`] for `stack` now. A `db` container compose.yaml no
+/// longer declares (the owner moved to a database of their own; `compose ps
+/// -a` still lists the old one) isn't the site's database, and `compose start
+/// db` couldn't start it. Unanswered: not stopped.
+pub(crate) fn database_stopped_now(stack: &Stack) -> bool {
+    if !database_stopped(&services_now(stack)) {
+        return false;
+    }
+    let mut c = compose(stack);
+    c.args(["config", "--services"]);
+    docker::try_capture(c).is_some_and(|out| out.lines().any(|l| l.trim() == "db"))
+}
+
 /// The `app` container as an update left it right after starting it: which
 /// container, how often its restart policy had restarted it, and when it last
 /// started. Compared at the end ([`restarted_since`]) to tell a converge that

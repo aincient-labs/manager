@@ -32,7 +32,7 @@ pub struct UpdateFacts {
     /// ([`crate::ops::DatabaseErased`]).
     pub database_erased: bool,
     /// The database container is stopped while the app runs
-    /// ([`boot::database_stopped`]).
+    /// ([`boot::database_stopped_now`]).
     pub database_stopped: bool,
     /// Containers that lost a network they declare ([`boot::detached_now`]).
     pub detached: Vec<Detached>,
@@ -249,7 +249,7 @@ pub fn gather(stack: &Stack, pf: &Preflight) -> UpdateFacts {
         docker_answering: true,
         engine_state: crate::ops::engine_state_of(stack),
         database_erased: crate::ops::stack_database_erased(stack),
-        database_stopped: boot::database_stopped(&boot::services_now(stack)),
+        database_stopped: boot::database_stopped_now(stack),
         detached: boot::detached_now(stack).unwrap_or_default(),
         out_of_memory,
         restarting,

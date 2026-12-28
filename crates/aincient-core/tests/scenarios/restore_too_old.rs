@@ -49,8 +49,11 @@ fn a_backup_too_old_for_the_installed_version_is_refused_untouched() {
         said
     };
 
-    // On a running site: its data stays as it is.
-    refused(&site);
+    // On a running site: its data stays as it is, and no command that would
+    // put the older version on it is offered.
+    let said = refused(&site);
+    assert!(said.contains("stays as it is"), "{said}");
+    assert!(!said.contains("app install"), "{said}");
     assert_eq!(site.sql("SELECT v FROM scn_marker"), "new", "untouched");
     assert_eq!(ops::list_backups(&site.stack).len(), 1, "no safety backup");
 

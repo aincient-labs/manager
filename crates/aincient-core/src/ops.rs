@@ -3061,11 +3061,11 @@ pub(crate) fn reconnect_site(stack: &Stack, r: &mut dyn Reporter) -> Result<bool
     Ok(true)
 }
 
-/// The database is stopped while the app runs ([`boot::database_stopped`]):
+/// The database is stopped while the app runs ([`boot::database_stopped_now`]):
 /// start it, then restart the app, whose boot ran without it and stays failed
 /// until it boots again. Whether it did.
 pub(crate) fn revive_database(stack: &Stack, r: &mut dyn Reporter) -> Result<bool> {
-    if !boot::database_stopped(&boot::services_now(stack)) {
+    if !boot::database_stopped_now(stack) {
         return Ok(false);
     }
     r.stage(
@@ -3648,7 +3648,7 @@ pub fn backup(stack: &Stack, label: Option<&str>, r: &mut dyn Reporter) -> Resul
     plan.announce(r);
     let site_id = plan.run(r, "check", "Checking the site…", |_| {
         ensure_running(stack)?;
-        if boot::database_stopped(&boot::services_now(stack)) {
+        if boot::database_stopped_now(stack) {
             return Err(DatabaseStopped.into());
         }
         // Before the dump: a folder the copy can't land in fails here in
@@ -4579,7 +4579,7 @@ impl std::fmt::Display for NotRunning {
 impl std::error::Error for NotRunning {}
 
 /// A backup was refused: the app runs, its database doesn't
-/// ([`boot::database_stopped`]), so there is nothing to dump from.
+/// ([`boot::database_stopped_now`]), so there is nothing to dump from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DatabaseStopped;
 
@@ -4614,7 +4614,18 @@ pub struct BackupTooOld {
 
 impl std::fmt::Display for BackupTooOld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (site, image, file) = (&self.site, &self.restore_on, self.file.display());
+        let (site, image) = (&self.site, &self.restore_on);
+        // A server's copy of an uploaded backup is gone by the time this is read.
+        let uploaded = self
+            .file
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|d| d.to_string_lossy().starts_with("atelier-restore."));
+        let file = if uploaded {
+            "<this backup's file>".to_string()
+        } else {
+            self.file.display().to_string()
+        };
         writeln!(
             f,
             "This backup is from Atelier {}. The version installed here can only take over \
@@ -4633,9 +4644,8 @@ impl std::fmt::Display for BackupTooOld {
         } else {
             write!(
                 f,
-                "To open it, add a new site (`atelier sites add <name>`) and, for that site, run \
-                 `atelier app install --image {image}`, then \
-                 `atelier data restore --other-site \"{file}\"`, then update it."
+                "Your site stays as it is. To look inside this backup, restore it on a \
+                 separate site that still runs that older version ({image})."
             )
         }
     }
