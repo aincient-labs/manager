@@ -287,6 +287,8 @@ pub(crate) struct ServiceRun {
     /// it last started. Set for a killed child too (the container keeps
     /// running), and reset by every start, a restart policy's included.
     pub oom_killed: bool,
+    /// `State.Running` (also true between two runs of a restart policy).
+    pub running: bool,
     /// `State.Restarting`: died, and Docker restarts it after a pause.
     pub restarting: bool,
     pub exit_code: i64,
@@ -489,6 +491,7 @@ impl Inspected {
             service: self.service().unwrap_or_default().to_string(),
             name: self.name().to_string(),
             oom_killed: self.state.oom_killed,
+            running: self.state.running,
             restarting: self.state.restarting,
             exit_code: self.state.exit_code,
             restart_count: self.restart_count,
@@ -935,6 +938,21 @@ pub(crate) fn services_now(stack: &Stack) -> Vec<ServiceRun> {
     };
     let names: Vec<&str> = services.iter().map(|(n, _)| n.as_str()).collect();
     inspect(&names).iter().map(Inspected::run).collect()
+}
+
+/// Whether the site's database container is stopped while its `app` runs: a
+/// Docker restart brought back only the services with a restart policy, or
+/// `db` was stopped by hand. The app then "runs" and can do nothing. A site
+/// stopped as a whole (or resting) isn't this, nor is one with no `db`
+/// container (Start creates it; a compose.yaml of the owner's may have none).
+pub(crate) fn database_stopped(services: &[ServiceRun]) -> bool {
+    let up = |name: &str| {
+        services
+            .iter()
+            .find(|s| s.service == name)
+            .map(|s| s.running)
+    };
+    up("app") == Some(true) && up("db") == Some(false)
 }
 
 /// The `app` container as an update left it right after starting it: which
@@ -1774,12 +1792,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stopped_database_counts_only_beside_a_running_app() {
+        let at = |service: &str, running: bool| ServiceRun {
+            running,
+            ..svc(service, false, false, 0)
+        };
+        assert!(database_stopped(&[at("db", false), at("app", true)]));
+        assert!(!database_stopped(&[at("db", true), at("app", true)]));
+        assert!(!database_stopped(&[at("db", false), at("app", false)]));
+        assert!(!database_stopped(&[at("app", true)]), "no db container");
+        assert!(!database_stopped(&[]), "Docker didn't say");
+    }
+
     fn svc(service: &str, oom: bool, restarting: bool, count: u64) -> ServiceRun {
         ServiceRun {
             id: format!("id-{service}"),
             service: service.into(),
             name: format!("atelier-x-{service}-1"),
             oom_killed: oom,
+            running: true,
             restarting,
             exit_code: if oom { 137 } else { 0 },
             restart_count: count,
@@ -1812,6 +1844,7 @@ mod tests {
                 service: "app".into(),
                 name: "atelier-scn-oom-app-1".into(),
                 oom_killed: true,
+                running: true,
                 restarting: true,
                 exit_code: 137,
                 restart_count: 5,

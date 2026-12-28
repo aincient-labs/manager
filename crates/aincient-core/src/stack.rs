@@ -536,6 +536,34 @@ pub const SUPERSEDED_COMPOSE_TEMPLATES: &[&str] = &[
     include_str!("../templates/compose-0.17.0.yaml"),
 ];
 
+/// The `compose.yaml` shipped before 0.10.0: no `edge`, `app` publishes the
+/// port itself, and `db` has no restart policy, so a Docker restart left it
+/// stopped under a running app (First Contact, 2026-12-28).
+pub const COMPOSE_BEFORE_EDGE: &str = include_str!("../templates/compose-0.4.0.yaml");
+
+/// The `app` image defaults [`COMPOSE_BEFORE_EDGE`] was shipped with (0.4.0,
+/// 0.2.1, 0.1.0): the only line its versions differ in besides `db`'s image.
+const APP_IMAGES_BEFORE_EDGE: [&str; 3] = [
+    "${AINCIENT_IMAGE:-ghcr.io/aincient-labs/atelier-cms:latest}",
+    "${AINCIENT_IMAGE:-ghcr.io/aincient-labs/atelier-cms:edge}",
+    "${AINCIENT_IMAGE:-ghcr.io/aincient-labs/atelier:edge}",
+];
+
+/// `current` with `db`'s restart policy added, when it is a
+/// [`COMPOSE_BEFORE_EDGE`] as shipped (whatever `db` image it runs now).
+/// Nothing else moves: giving such a site an `edge` is the checkup's repair,
+/// which asks first.
+fn before_edge_with_db_restart(current: &str, db: &str, app: &str) -> Option<String> {
+    let shipped = COMPOSE_BEFORE_EDGE
+        .replace(
+            &format!("    image: {DB_IMAGE}\n"),
+            &format!("    image: {db}\n"),
+        )
+        .replace(APP_IMAGES_BEFORE_EDGE[0], app);
+    (APP_IMAGES_BEFORE_EDGE.contains(&app) && shipped == current)
+        .then(|| current.replacen("\n  app:\n", "\n    restart: unless-stopped\n  app:\n", 1))
+}
+
 /// True for the current compose template or a superseded shipped one, exactly
 /// as shipped (the same rule as [`is_shipped_edge_conf`]).
 fn is_shipped_compose(s: &str) -> bool {
@@ -557,15 +585,18 @@ fn compose_with_images(template: &str, db: &str, edge: &str) -> String {
 
 /// The `compose.yaml` to write over `current`, when `current` is a superseded
 /// shipped template (with whatever `db` / `edge` images it runs now): the
-/// current template with those same images. `None` for anything else — the
+/// current template with those same images. One from before `edge` only gains
+/// `db`'s restart policy. `None` for anything else — the
 /// current template, a hand-edited file, one with more or fewer services.
 fn refreshed_compose(current: &str) -> Option<String> {
     let images: Vec<&str> = current
         .lines()
         .filter_map(|l| l.strip_prefix("    image: "))
         .collect();
-    let [db, _app, edge] = images.as_slice() else {
-        return None;
+    let (db, edge) = match images.as_slice() {
+        [db, _app, edge] => (db, edge),
+        [db, app] => return before_edge_with_db_restart(current, db, app),
+        _ => return None,
     };
     SUPERSEDED_COMPOSE_TEMPLATES
         .iter()
@@ -2356,6 +2387,32 @@ mod tests {
             Some((LEGACY_DB_IMAGE.to_string(), DB_IMAGE.to_string()))
         );
         assert!(stack.pending_edge_image_migration().is_some());
+    }
+
+    #[test]
+    fn a_compose_from_before_edge_only_gains_the_db_restart_policy() {
+        for (db, app) in [
+            (DB_IMAGE, APP_IMAGES_BEFORE_EDGE[0]),
+            (DB_IMAGE, APP_IMAGES_BEFORE_EDGE[1]), // First Contact's
+            (LEGACY_DB_IMAGE, APP_IMAGES_BEFORE_EDGE[2]),
+        ] {
+            let old = COMPOSE_BEFORE_EDGE
+                .replace(DB_IMAGE, db)
+                .replace(APP_IMAGES_BEFORE_EDGE[0], app);
+            assert!(!db_block(&old).contains("restart:"));
+            let new = refreshed_compose(&old).expect("a shipped file");
+            assert!(db_block(&new).ends_with("      retries: 10\n    restart: unless-stopped\n"));
+            assert_eq!(
+                new.replacen("    restart: unless-stopped\n", "", 1),
+                old,
+                "nothing else changed"
+            );
+            assert_eq!(refreshed_compose(&new), None, "only once");
+        }
+        let edited = COMPOSE_BEFORE_EDGE.replace("retries: 10", "retries: 20");
+        assert_eq!(refreshed_compose(&edited), None, "the owner's own file");
+        let own_image = COMPOSE_BEFORE_EDGE.replace(APP_IMAGES_BEFORE_EDGE[0], "my/fork:1");
+        assert_eq!(refreshed_compose(&own_image), None);
     }
 
     #[test]

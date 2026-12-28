@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An update of a site whose database had stopped, for example after Docker restarted, downloaded the new version
+  and then failed with a message about `pg_dump`. The update now says before it starts that the database isn't
+  running, and offers **Start your site**.
+- **Start** (and the checkup's repair) brings a stopped database back and restarts the site with it. Until now the
+  site could keep failing after its database was back.
+- Sites installed with Manager 0.9 or older: the database now restarts together with Docker. It stayed stopped after
+  every Docker restart. Your site gets this with its next **Start** or update, unless you changed its `compose.yaml`
+  yourself.
+- Restoring a backup that is too old for the installed version is refused before anything is changed, and the message
+  says which version to restore it on. Until now the restore replaced the site's data first and then failed.
+
 ## [0.20.1] - 2026-12-27
 
 ### Fixed

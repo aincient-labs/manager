@@ -3061,6 +3061,32 @@ pub(crate) fn reconnect_site(stack: &Stack, r: &mut dyn Reporter) -> Result<bool
     Ok(true)
 }
 
+/// The database is stopped while the app runs ([`boot::database_stopped`]):
+/// start it, then restart the app, whose boot ran without it and stays failed
+/// until it boots again. Whether it did.
+pub(crate) fn revive_database(stack: &Stack, r: &mut dyn Reporter) -> Result<bool> {
+    if !boot::database_stopped(&boot::services_now(stack)) {
+        return Ok(false);
+    }
+    r.stage(
+        Stage::Starting,
+        "Your site's database had stopped. Starting it, then restarting the site (your data stays)…",
+        None,
+    );
+    run_recovering(
+        stack,
+        // scenario: update_with_a_stopped_db_is_refused_until_start_brings_it_back
+        &["start", "db"],
+        "start the database",
+        r,
+    )?;
+    let mut c = compose(stack);
+    // scenario: update_with_a_stopped_db_is_refused_until_start_brings_it_back
+    c.args(["restart", "app"]);
+    run_step(c, "restart the site", r)?;
+    Ok(true)
+}
+
 /// The steps of [`wake_recovering`], so its order is tested against a fake.
 /// [`LocalWake`] is the real one.
 trait WakeSteps {
@@ -3519,6 +3545,7 @@ pub fn start(stack: &Stack, r: &mut dyn Reporter) -> Result<bool> {
     // recovery) never gets it back from `compose start`/`up` or a Docker
     // restart: reconnect it first, and reboot an app that booted without it.
     reconnect_site(stack, r)?;
+    revive_database(stack, r)?;
     // DECISIONS 0488: with the engine up, Start is its Wake (refused while
     // locked down), so the engine's state stays the site's state.
     if let Some(info) = ready_engine(stack) {
@@ -3621,6 +3648,9 @@ pub fn backup(stack: &Stack, label: Option<&str>, r: &mut dyn Reporter) -> Resul
     plan.announce(r);
     let site_id = plan.run(r, "check", "Checking the site…", |_| {
         ensure_running(stack)?;
+        if boot::database_stopped(&boot::services_now(stack)) {
+            return Err(DatabaseStopped.into());
+        }
         // Before the dump: a folder the copy can't land in fails here in
         // plain words, not as Docker's "permission denied" after the dump.
         std::fs::create_dir_all(stack.backups_dir()).map_err(|_| BackupsNotWritable {
@@ -4548,6 +4578,107 @@ impl std::fmt::Display for NotRunning {
 
 impl std::error::Error for NotRunning {}
 
+/// A backup was refused: the app runs, its database doesn't
+/// ([`boot::database_stopped`]), so there is nothing to dump from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatabaseStopped;
+
+impl std::fmt::Display for DatabaseStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Your site's database isn't running, so your site can't be backed up. Start your \
+             site (`atelier app start`), then try again. Your site's data is safe.",
+        )
+    }
+}
+
+impl std::error::Error for DatabaseStopped {}
+
+/// A restore was refused: the backup's data is older than the installed
+/// version can migrate (its upgrade floor). The appliance would refuse it too,
+/// but only once the site's database had been replaced by the backup's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupTooOld {
+    /// The Atelier version of the backup's data.
+    pub data: Version,
+    /// The oldest version the installed one migrates.
+    pub floor: Version,
+    /// The release to restore on: the first stop on the way to the installed one.
+    pub restore_on: String,
+    pub file: PathBuf,
+    /// The site has no database (it was erased), so it can take the detour itself.
+    pub erased: bool,
+    /// `--site <slug> ` for the commands, or nothing.
+    site: String,
+}
+
+impl std::fmt::Display for BackupTooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (site, image, file) = (&self.site, &self.restore_on, self.file.display());
+        writeln!(
+            f,
+            "This backup is from Atelier {}. The version installed here can only take over \
+             data from {} or newer, so it can't be restored directly. Nothing was changed.",
+            self.data, self.floor
+        )?;
+        if self.erased {
+            write!(
+                f,
+                "Restore it on the older version first, then update. On the command line:\n\
+                 \x20 atelier {site}app install --image {image}\n\
+                 \x20 atelier {site}data restore \"{file}\"\n\
+                 \x20 atelier {site}app channel stable\n\
+                 \x20 atelier {site}app update"
+            )
+        } else {
+            write!(
+                f,
+                "To open it, add a new site (`atelier sites add <name>`) and, for that site, run \
+                 `atelier app install --image {image}`, then \
+                 `atelier data restore --other-site \"{file}\"`, then update it."
+            )
+        }
+    }
+}
+
+impl std::error::Error for BackupTooOld {}
+
+/// Refuse with [`BackupTooOld`] before a restore touches anything. A backup
+/// or an image that doesn't say its version goes ahead, as before.
+fn refuse_too_old_backup(stack: &Stack, file: &Path) -> Result<()> {
+    let data = snapshot_manifest(file)
+        .and_then(|m| m.version_of_data())
+        .and_then(|v| Version::parse(&v));
+    let probe = site_probe(stack).unwrap_or_default();
+    let (Some(data), Some(floor)) = (data, probe.floor) else {
+        return Ok(());
+    };
+    if data >= floor {
+        return Ok(());
+    }
+    // The floor's release may itself be too new for this data: the route's
+    // first stop. Unreadable registry: the floor's release.
+    let route = plan_route(Some(data), stack.image(), probe, None);
+    let restore_on = route
+        .steps
+        .first()
+        .filter(|s| !s.is_target)
+        .map_or_else(|| waypoint_image(floor), |s| s.image.clone());
+    Err(BackupTooOld {
+        data,
+        floor,
+        restore_on,
+        file: file.to_path_buf(),
+        erased: stack_database_erased(stack),
+        site: stack
+            .slug
+            .as_ref()
+            .map(|s| format!("--site {s} "))
+            .unwrap_or_default(),
+    }
+    .into())
+}
+
 /// A restore was refused: the archive belongs to another site (m2-6, D-04).
 /// Typed so a front-end can offer the override instead of only showing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -4752,6 +4883,7 @@ pub fn restore_with(
     if let Some(note) = identity.message().filter(|_| !opts.identity_shown) {
         r.log(note);
     }
+    refuse_too_old_backup(stack, file)?;
     let erased = restore_into_erased(stack, r)?;
     // A restore drops the database before loading the backup: without a copy of
     // the site as it is now, a wrong pick or a failed load loses the work since.

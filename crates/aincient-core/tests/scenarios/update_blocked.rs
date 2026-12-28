@@ -26,7 +26,7 @@ use crate::harness::{
 
 /// The update must refuse with [`UpdateBlocked`] and leave the site as it
 /// was: the app on `old`, no backup, nothing pulled or backed up in the feed.
-fn refused_untouched(site: &Site, old: &str) -> Vec<Blocker> {
+pub(crate) fn refused_untouched(site: &Site, old: &str) -> Vec<Blocker> {
     let mut feed = Feed::default();
     let refused = ops::update_with(&site.stack, &UpdateOptions::default(), &mut feed)
         .expect_err("an update of a site that isn't ready must be refused");

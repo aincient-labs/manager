@@ -689,6 +689,23 @@ impl Site {
         (image, id)
     }
 
+    /// Move `image` (one [`build_app`](Self::build_app) made) to the same
+    /// build labelled as Atelier `version`, which migrates from `floor` on.
+    pub fn release(&mut self, image: &str, version: &str, floor: &str) -> String {
+        let ctx = self.stack.home.join(format!(".release-{version}"));
+        std::fs::create_dir_all(&ctx).expect("build context");
+        std::fs::write(
+            ctx.join("Dockerfile"),
+            format!(
+                "FROM {image}\nARG MARK\nLABEL org.opencontainers.image.version={version} \\\n  dev.atelier.upgrade.min-from={floor}\n"
+            ),
+        )
+        .expect("Dockerfile");
+        let id = self.build(image, &ctx, version, &[]);
+        let _ = std::fs::remove_dir_all(&ctx);
+        id
+    }
+
     /// Build the scenario Postgres ([`DB_DOCKERFILE`]) as `image` (a name with
     /// [`PREFIX`] in it), stamped `mark`: its image ID. Removed with the site.
     pub fn build_db(&mut self, image: &str, mark: &str) -> String {
@@ -872,6 +889,21 @@ impl Site {
 
     pub fn running(&self, service: &str) -> bool {
         self.inspect(service, "{{.State.Running}}") == "true"
+    }
+
+    /// Whether the app's web server answers, asked from inside its container.
+    pub fn app_serves(&self) -> bool {
+        try_docker(&[
+            "exec",
+            &self.container("app"),
+            "nc",
+            "-z",
+            "-w",
+            "2",
+            "127.0.0.1",
+            "80",
+        ])
+        .is_ok()
     }
 
     /// Whether `app` reaches the database by its service name, from inside.

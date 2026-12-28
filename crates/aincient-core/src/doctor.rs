@@ -365,6 +365,8 @@ fn apply(stack: &Stack, repair: Repair, r: &mut dyn Reporter) -> Result<Option<S
             // A container that lost its network: reconnect it (and reboot the
             // app that booted without it); `up` alone never would.
             ops::reconnect_site(stack, r).map_err(|e| format!("{e:#}"))?;
+            // The same for a database that stopped under a running app.
+            ops::revive_database(stack, r).map_err(|e| format!("{e:#}"))?;
             // `--no-recreate`: a repair creates what is missing and starts what is
             // stopped, never rebuilds a container on whatever image a shared tag
             // now names (that would be an update without its backup).

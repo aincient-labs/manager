@@ -31,6 +31,9 @@ pub struct UpdateFacts {
     /// The site was backed up before, yet its database volume is gone
     /// ([`crate::ops::DatabaseErased`]).
     pub database_erased: bool,
+    /// The database container is stopped while the app runs
+    /// ([`boot::database_stopped`]).
+    pub database_stopped: bool,
     /// Containers that lost a network they declare ([`boot::detached_now`]).
     pub detached: Vec<Detached>,
     /// Services Docker stopped for lack of memory now: `State.OOMKilled`, or an
@@ -59,6 +62,8 @@ pub enum Blocker {
     LowDisk(Free),
     /// The database volume is gone; a restore is the way back.
     DatabaseErased,
+    /// The database is stopped while the app runs; Start brings it back.
+    DatabaseStopped,
     /// Part of the site lost its network; Start reconnects it.
     Detached(Vec<Detached>),
     /// Part of the site ran out of memory; `remedy` says where to raise it.
@@ -81,7 +86,8 @@ pub enum WayForward {
     FreeUpSpace,
     /// The Backups tab (Restore).
     Restore,
-    /// Start the site (it reconnects a detached container).
+    /// Start the site (it reconnects a detached container, and starts a
+    /// stopped database).
     Start,
     /// Run a checkup.
     Checkup,
@@ -119,6 +125,10 @@ impl Blocker {
                  is nothing to update. Restore a backup first (Backups tab, or `atelier data \
                  restore <file>`)."
                 .into(),
+            Blocker::DatabaseStopped => format!(
+                "Your site's database isn't running, so your site can't be backed up or \
+                 updated. Start your site (`atelier app start`), then update again. {SAFE}"
+            ),
             Blocker::Detached(lost) => format!(
                 "Part of your site has lost its connection to the site's network ({}). Start \
                  your site (`atelier app start`): Atelier reconnects it. Then update again. \
@@ -146,7 +156,7 @@ impl Blocker {
             Blocker::DockerNotAnswering => Some(WayForward::RestartDocker),
             Blocker::LowDisk(_) => Some(WayForward::FreeUpSpace),
             Blocker::DatabaseErased => Some(WayForward::Restore),
-            Blocker::Detached(_) => Some(WayForward::Start),
+            Blocker::Detached(_) | Blocker::DatabaseStopped => Some(WayForward::Start),
             Blocker::OutOfMemory { .. } => None,
             Blocker::CrashLooping(_) => Some(WayForward::Checkup),
             Blocker::EngineLocked => Some(WayForward::Unlock),
@@ -185,6 +195,8 @@ pub fn ready_to_update(facts: &UpdateFacts) -> Vec<Blocker> {
     }
     if facts.database_erased {
         out.push(Blocker::DatabaseErased);
+    } else if facts.database_stopped {
+        out.push(Blocker::DatabaseStopped);
     }
     if !facts.detached.is_empty() {
         out.push(Blocker::Detached(facts.detached.clone()));
@@ -237,6 +249,7 @@ pub fn gather(stack: &Stack, pf: &Preflight) -> UpdateFacts {
         docker_answering: true,
         engine_state: crate::ops::engine_state_of(stack),
         database_erased: crate::ops::stack_database_erased(stack),
+        database_stopped: boot::database_stopped(&boot::services_now(stack)),
         detached: boot::detached_now(stack).unwrap_or_default(),
         out_of_memory,
         restarting,
@@ -499,6 +512,24 @@ mod tests {
         assert_eq!(b, vec![Blocker::CrashLooping(set(&["db"]))]);
         assert_eq!(b[0].way_forward(), Some(WayForward::Checkup));
         assert!(b[0].message().contains("keeps stopping and starting again"));
+    }
+
+    #[test]
+    fn a_stopped_database_blocks_with_start_unless_it_is_gone() {
+        let b = ready_to_update(&UpdateFacts {
+            database_stopped: true,
+            ..healthy()
+        });
+        assert_eq!(b, vec![Blocker::DatabaseStopped]);
+        assert_eq!(b[0].way_forward(), Some(WayForward::Start));
+        assert!(b[0].message().contains("atelier app start"));
+        // Start refuses an erased one, so only the restore is offered.
+        let b = ready_to_update(&UpdateFacts {
+            database_stopped: true,
+            database_erased: true,
+            ..healthy()
+        });
+        assert_eq!(b, vec![Blocker::DatabaseErased]);
     }
 
     #[test]
